@@ -1,6 +1,7 @@
 """HTTP integration tests for snapshot plus cumulative-overlay updates."""
 import http.server, io, shutil, subprocess, sys, tempfile, threading, zipfile
 from pathlib import Path
+from streaming_zip import normalize
 
 
 def archive(files, deleted=()):
@@ -8,7 +9,7 @@ def archive(files, deleted=()):
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
         for name, data in sorted(files.items()): z.writestr(name, data)
         if deleted: z.writestr('1kb.updates.ini', ''.join(f'delete={p}\n' for p in sorted(deleted)))
-    return out.getvalue()
+    return normalize(out.getvalue())
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -31,7 +32,7 @@ def main():
         server.assets['/current.ini']=text.encode()
     def run(root):
         server.requests.clear(); result=subprocess.run([driver,str(root),base+'/current.ini'],capture_output=True,timeout=60)
-        assert result.returncode==0,result.stderr.decode(errors='replace');assert not (root/'.update').exists();return server.requests[:]
+        assert result.returncode==0,(result.stderr.decode(errors='replace'), server.requests);assert not (root/'.update').exists();return server.requests[:]
     try:
       with tempfile.TemporaryDirectory(prefix='1kb-simple-runtime-') as tmp:
         base_files={'app.exe':exe,'A':b'a','B':b'b','unchanged':b'same'}

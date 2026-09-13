@@ -1,6 +1,7 @@
 Launcher.exe
 Launcher.pdb
 1KB.exe
+1KB-runtime.exe
 /r
 1KB-template.exe
 1KB.pdb

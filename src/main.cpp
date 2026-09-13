@@ -269,8 +269,8 @@ static bool PreparePackage(const std::wstring& url,const std::wstring& prepared,
     bool received=HttpGetUrl(url,nullptr,nullptr,Updates::PackageLimit,Limits::DownloadTimeoutMs,nullptr,nullptr,ConsumePackageDownload,&download);bool authenticated=!encrypted||received&&FinishPayloadDecrypt(decrypt);bool ok=received&&authenticated&&extractor.finish();EndPayloadDecrypt(decrypt);if(ok){auto instructions=prepared+L"\\1kb.updates.ini";ok=changes?Updates::ReadUpdateInstructions(prepared,deleted):Updates::Missing(instructions);}if(!ok)error=UpdateCancelled()?L"Cancelled.":!crypto.message.empty()?crypto.message:gLastHttpStatus?L"The application server returned HTTP "+std::to_wstring(gLastHttpStatus)+L" while downloading the update.":received?L"The streaming package is invalid, unsafe, truncated, or malformed.":L"The application package could not be downloaded.";return ok;
 }
 static bool PrepareAndActivate(const UpdateResponse& update,bool,std::wstring& error){
-    std::wstring current;bool haveCurrent=CurrentValid(current),sameSnapshot=haveCurrent&&!gSnapshotDownload.empty()&&gSnapshotDownload==update.manifest.download;
-    bool incremental=Updates::UseChanges(haveCurrent,gSnapshotDownload,update.manifest);if(sameSnapshot&&!incremental){error=L"The release does not contain changes for this snapshot.";return false;}
+    std::wstring current;bool haveCurrent=CurrentValid(current),sameSnapshot=haveCurrent&&!gSnapshotDownload.empty()&&gSnapshotDownload==update.download;
+    bool incremental=Updates::UseChanges(haveCurrent,gSnapshotDownload,update.download,update.changes);if(sameSnapshot&&!incremental){error=L"The release does not contain changes for this snapshot.";return false;}
     auto work=g.root+L"\\.update";RuntimeSupport::DeleteTree(work);auto snapshot=work+L"\\snapshot",changes=work+L"\\changes";if(!Updates::Tree(work)){error=L"The update work directory could not be created.";return false;}
     std::set<std::wstring> deleted;bool prepared=false;
     if(incremental)prepared=PreparePackage(update.changes,changes,true,deleted,error);
@@ -281,7 +281,7 @@ static bool PrepareAndActivate(const UpdateResponse& update,bool,std::wstring& e
     while(haveCurrent&&DirectoryRunning(g.versions+L"\\"+current)){if(UpdateCancelled()){ReleaseMutex(gate);CloseHandle(gate);RuntimeSupport::DeleteTree(work);error=L"Cancelled.";return false;}SetUpdateUi(L"Waiting for application to close",gUpdateProgressDetail,-1);Sleep(500);}
     SetUpdateUi(L"Installing",gUpdateProgressDetail,-1);gResolvedVersion.clear();gResolvedApplication.clear();bool installed=incremental?Updates::InstallIncremental(g.root,current,update.manifest.version,changes,deleted):Updates::InstallFull(g.root,update.manifest.version,snapshot,update.changes.empty()?nullptr:&changes,deleted);
     if(installed&&AppPath(update.manifest.version).empty()){DeleteFileW(g.current.c_str());installed=false;error=L"The installed release does not have an unambiguous application executable.";}
-    if(installed){gSnapshotDownload=update.manifest.download;if(!PersistApplicationState())WarnPersistence();}
+    if(installed){gSnapshotDownload=update.download;if(!PersistApplicationState())WarnPersistence();}
     ReleaseMutex(gate);CloseHandle(gate);RuntimeSupport::DeleteTree(work);if(!installed&&error.empty())error=L"The update could not be installed; the next launch will repair from the full snapshot.";return installed;
 }
 enum class UpdateResult { Failed,NoUpdate,Installed,Cancelled };
@@ -570,9 +570,9 @@ static int LauncherMain(){
     LoadPersistedOverrides();std::wstring existing;bool hadInstalled=CurrentValid(existing);
     bool updateFirst=cfg.mode==UpdateMode::Yes||!hadInstalled;
     DWORD updateLock=WaitForSingleObject(updateMutex,0);bool ownsUpdate=updateLock==WAIT_OBJECT_0||updateLock==WAIT_ABANDONED;
-    if(updateFirst&&!ownsUpdate){CloseHandle(gConfigurationMutex);gConfigurationMutex=nullptr;CloseHandle(updateMutex);return updateLock==WAIT_TIMEOUT?0:1;}
+    if(updateFirst&&!ownsUpdate&&!hadInstalled){updateLock=WaitForSingleObject(updateMutex,INFINITE);ownsUpdate=updateLock==WAIT_OBJECT_0||updateLock==WAIT_ABANDONED;if(!ownsUpdate){CloseHandle(gConfigurationMutex);gConfigurationMutex=nullptr;CloseHandle(updateMutex);return 1;}}
     if(ownsUpdate)LoadPersistedOverrides();
-    if(updateFirst)ShowUpdateUi(hadInstalled?existing:L"");
+    if(updateFirst&&ownsUpdate)ShowUpdateUi(hadInstalled?existing:L"");
     std::wstring installed,updateError;UpdateResult result=UpdateResult::NoUpdate;bool backgroundUpdate=false;
     if(updateFirst&&ownsUpdate)result=CheckAndInstall(installed,updateError);
     if(gUpdateUi.thread&&result==UpdateResult::Installed)SetUpdateUi(hadInstalled?L"Update ready":L"Ready to launch",L"Version "+installed+L" is installed",UpdateProgressPixels);else if(result==UpdateResult::Failed)ShowUpdateFailureUi(updateError,hadInstalled);

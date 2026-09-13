@@ -66,6 +66,10 @@ def main():
             extracted = root / 'lzma'
             assert subprocess.run([exe, 'extract', str(lzma), str(extracted)]).returncode == 0
             assert (extracted / 'data.txt').read_bytes() == b'lzma payload' * 1000
+            package, streamed = root / 'lzma-package.zip', root / 'lzma-streamed'
+            assert subprocess.run([exe, 'package', str(lzma), str(package)]).returncode == 0
+            assert subprocess.run([exe, 'stream', str(package), str(streamed)]).returncode == 0
+            assert (streamed / 'data.txt').read_bytes() == b'lzma payload' * 1000
 
         for i, data in enumerate(cases):
             archive = root / f'bad-{i}.zip'

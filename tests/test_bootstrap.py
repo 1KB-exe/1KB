@@ -12,6 +12,7 @@ import threading
 import time
 import winreg
 from pathlib import Path
+from streaming_zip import normalize
 
 
 class Server(http.server.ThreadingHTTPServer):
@@ -30,7 +31,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             output = io.BytesIO()
             with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
                 archive.writestr('application.exe', server.application)
-            server.package = output.getvalue()
+            server.package = normalize(output.getvalue())
             body = (
                 f"version={server.version}\n"
                 f"download=http://localhost:{server.server_port}/application-{server.version}.zip\n"
@@ -90,6 +91,25 @@ def wait_for(predicate, timeout=20):
             return True
         time.sleep(0.05)
     return False
+
+
+def check_empty_manager_stays_open(builder, root):
+    local = root / "empty-manager"
+    local.mkdir()
+    env = os.environ.copy()
+    env["LOCALAPPDATA"] = str(local)
+    env["TMP"] = str(local)
+    process = subprocess.Popen(
+        [str(builder)], env=env, creationflags=subprocess.CREATE_NEW_CONSOLE,
+    )
+    try:
+        time.sleep(2)
+        assert process.poll() is None, "empty manager exited instead of waiting at New App"
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=5)
+    assert (local / "1kb").is_dir()
 
 
 def build_launcher(builder, application, local, app_id):
@@ -198,6 +218,10 @@ def main():
         with tempfile.TemporaryDirectory(prefix="1KB.exe runtime ") as temporary:
             root = Path(temporary)
             app_id = f"http://localhost:{server.server_port}/1KB.ini#capture-runtime"
+
+            # Explorer-style first launch must wait at New App rather than
+            # treating the new console's initial resize event as cancellation.
+            check_empty_manager_stays_open(builder, root)
 
             # Concurrent recovery-cache runtimes must atomically promote a valid
             # canonical runtime without sharing a fixed download destination.
