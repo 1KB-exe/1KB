@@ -31,6 +31,7 @@ set "TEMPBUILD=%CD%\.1KB-build"
 if exist "%TEMPBUILD%" rmdir /s /q "%TEMPBUILD%"
 mkdir "%TEMPBUILD%" || goto :failed
 py -3 tools\write-runtime-url-inc.py src\Config.h "%TEMPBUILD%\runtime-url.inc" || goto :failed
+py -3 tools\write-version-files.py VERSION "%TEMPBUILD%\version.inc" "%TEMPBUILD%\runtime.manifest" "%TEMPBUILD%\conventional-launcher.manifest" || goto :failed
 
 set "RUNTIME=/MD"
 if /I "%STATIC_ONEKB_RUNTIME%"=="1" set "RUNTIME=/MT"
@@ -41,7 +42,7 @@ set "LINKCOMMON=winhttp.lib shell32.lib ole32.lib user32.lib bcrypt.lib /LTCG /O
 call "%VCVARS32%" >nul
 
 echo Compiling downloadable x86 launcher runtime resources...
-rc.exe /nologo /I src /fo "%TEMPBUILD%\runtime.res" src\runtime.rc || goto :failed
+rc.exe /nologo /I src /I "%TEMPBUILD%" /fo "%TEMPBUILD%\runtime.res" src\runtime.rc || goto :failed
 
 echo Compiling downloadable x86 launcher runtime...
 for %%F in (adler32 crc32 deflate trees zutil inflate inftrees inffast) do cl.exe /c third_party\zlib\%%F.c %COMMON% /wd4127 /wd4242 /wd4244 /wd4267 /wd4702 /Fo"%TEMPBUILD%\runtime-zlib-%%F.obj" || goto :failed
@@ -50,7 +51,14 @@ rem Keep normal PE layout and security protections. /Brepro removes wall-clock
 rem linker timestamps; reproducibility requires identical toolchain and inputs.
 cl.exe /c src\overlay-identity.cpp %COMMON% /DONEKB_RUNTIME_ONLY /Fo"%TEMPBUILD%\overlay-identity-runtime.obj" || goto :failed
 cl.exe /c src\payload-crypto.cpp %COMMON% /DONEKB_RUNTIME_ONLY /Fo"%TEMPBUILD%\payload-crypto-runtime.obj" || goto :failed
-cl.exe src\main.cpp "%TEMPBUILD%\runtime-zlib-*.obj" "%TEMPBUILD%\runtime-lzma.obj" "%TEMPBUILD%\overlay-identity-runtime.obj" "%TEMPBUILD%\payload-crypto-runtime.obj" "%TEMPBUILD%\runtime.res" %COMMON% /DONEKB_RUNTIME_ONLY /Fo"%TEMPBUILD%\runtime.obj" /Fd"%TEMPBUILD%\runtime.pdb" /Fe"%TEMPBUILD%\1KB-runtime.exe" /link %LINKCOMMON% /Brepro /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:src\runtime.manifest || goto :failed
+cl.exe src\main.cpp "%TEMPBUILD%\runtime-zlib-*.obj" "%TEMPBUILD%\runtime-lzma.obj" "%TEMPBUILD%\overlay-identity-runtime.obj" "%TEMPBUILD%\payload-crypto-runtime.obj" "%TEMPBUILD%\runtime.res" %COMMON% /DONEKB_RUNTIME_ONLY /Fo"%TEMPBUILD%\runtime.obj" /Fd"%TEMPBUILD%\runtime.pdb" /Fe"%TEMPBUILD%\1KB-runtime.exe" /link %LINKCOMMON% /Brepro /SUBSYSTEM:WINDOWS /MANIFEST:EMBED /MANIFESTINPUT:"%TEMPBUILD%\runtime.manifest" || goto :failed
+
+echo Compiling conventional x86 launcher templates...
+rc.exe /nologo /I src /I "%TEMPBUILD%" /fo "%TEMPBUILD%\conventional-launcher.res" src\conventional-launcher.rc || goto :failed
+cl.exe /c src\conventional-bootstrap.cpp /nologo /std:c++17 /utf-8 /O1 /Os /Oi- /GS- /GR- /EHsc- /MT /DUNICODE /D_UNICODE /Fo"%TEMPBUILD%\conventional-gui.obj" || goto :failed
+link.exe /nologo "%TEMPBUILD%\conventional-gui.obj" "%TEMPBUILD%\conventional-launcher.res" /out:"%TEMPBUILD%\1KB-conventional-gui.exe" /entry:ConventionalEntry /subsystem:windows,6.0 /machine:x86 /dynamicbase /nxcompat /opt:ref /opt:icf /manifest:embed /manifestinput:"%TEMPBUILD%\conventional-launcher.manifest" kernel32.lib urlmon.lib shell32.lib user32.lib libcmt.lib || goto :failed
+cl.exe /c src\conventional-bootstrap.cpp /nologo /std:c++17 /utf-8 /O1 /Os /Oi- /GS- /GR- /EHsc- /MT /DUNICODE /D_UNICODE /DONEKB_CONSOLE_BOOTSTRAP /Fo"%TEMPBUILD%\conventional-console.obj" || goto :failed
+link.exe /nologo "%TEMPBUILD%\conventional-console.obj" "%TEMPBUILD%\conventional-launcher.res" /out:"%TEMPBUILD%\1KB-conventional-console.exe" /entry:ConventionalEntry /subsystem:console,6.0 /machine:x86 /dynamicbase /nxcompat /opt:ref /opt:icf /manifest:embed /manifestinput:"%TEMPBUILD%\conventional-launcher.manifest" kernel32.lib urlmon.lib shell32.lib user32.lib libcmt.lib || goto :failed
 
 echo Assembling tiny x86 GUI bootstrap template...
 ml.exe /nologo /c /coff /I"%TEMPBUILD%" /Fo"%TEMPBUILD%\bootstrap-gui.obj" src\bootstrap-x86.asm || goto :failed
@@ -81,17 +89,15 @@ echo Embedding bootstrap templates and Crinkler cores...
 >>"%TEMPBUILD%\embedded.rc" echo 105 RCDATA "1KB-console-crinkler.exe"
 >>"%TEMPBUILD%\embedded.rc" echo 106 RCDATA "1KB-gui-icon-core.exe"
 >>"%TEMPBUILD%\embedded.rc" echo 107 RCDATA "1KB-console-icon-core.exe"
+>>"%TEMPBUILD%\embedded.rc" echo 108 RCDATA "1KB-conventional-gui.exe"
+>>"%TEMPBUILD%\embedded.rc" echo 109 RCDATA "1KB-conventional-console.exe"
 pushd "%TEMPBUILD%"
 rc.exe /nologo /fo embedded.res embedded.rc
 if errorlevel 1 (popd & goto :failed)
 popd
 
-echo Compiling 1KB.exe icon resource...
->"%TEMPBUILD%\icon.rc" echo 1 ICON "../src/1KB-logo.ico"
-pushd "%TEMPBUILD%"
-rc.exe /nologo /fo icon.res icon.rc
-if errorlevel 1 (popd & goto :failed)
-popd
+echo Compiling 1KB.exe resources...
+rc.exe /nologo /I src /I "%TEMPBUILD%" /fo "%TEMPBUILD%\builder.res" src\builder.rc || goto :failed
 
 echo Compiling 1KB.exe builder...
 for %%F in (adler32 compress crc32 deflate trees zutil inflate inftrees inffast) do cl.exe /c third_party\zlib\%%F.c %COMMON% /wd4127 /wd4242 /wd4244 /wd4267 /wd4702 /Fo"%TEMPBUILD%\zlib-%%F.obj" || goto :failed
@@ -101,7 +107,7 @@ cl.exe /c src\overlay-identity.cpp %COMMON% /DONEKB_BUILDER_ONLY /Fo"%TEMPBUILD%
 cl.exe /c src\icon-crinkler-packer.cpp %COMMON% /DONEKB_BUILDER_ONLY /Fo"%TEMPBUILD%\icon-crinkler-packer.obj" || goto :failed
 cl.exe /c src\deployment-manager.cpp %COMMON% /DONEKB_BUILDER_ONLY /Fo"%TEMPBUILD%\deployment-manager.obj" || goto :failed
 cl.exe /c src\payload-crypto.cpp %COMMON% /DONEKB_BUILDER_ONLY /Fo"%TEMPBUILD%\payload-crypto-builder.obj" || goto :failed
-cl.exe src\main.cpp "%TEMPBUILD%\icon-png-optimizer.obj" "%TEMPBUILD%\zlib-adler32.obj" "%TEMPBUILD%\zlib-compress.obj" "%TEMPBUILD%\zlib-crc32.obj" "%TEMPBUILD%\zlib-deflate.obj" "%TEMPBUILD%\zlib-trees.obj" "%TEMPBUILD%\zlib-zutil.obj" "%TEMPBUILD%\zlib-inflate.obj" "%TEMPBUILD%\zlib-inftrees.obj" "%TEMPBUILD%\zlib-inffast.obj" "%TEMPBUILD%\lzma.obj" "%TEMPBUILD%\overlay-identity-builder.obj" "%TEMPBUILD%\deployment-manager.obj" "%TEMPBUILD%\payload-crypto-builder.obj" "%TEMPBUILD%\icon-crinkler-packer.obj" "%TEMPBUILD%\embedded.res" "%TEMPBUILD%\icon.res" %COMMON% /DONEKB_BUILDER_ONLY /Fo"%TEMPBUILD%\builder.obj" /Fd"%TEMPBUILD%\builder.pdb" /Fe"%TEMPBUILD%\1KB.exe" /link %LINKCOMMON% /HIGHENTROPYVA /SUBSYSTEM:CONSOLE || goto :failed
+cl.exe src\main.cpp "%TEMPBUILD%\icon-png-optimizer.obj" "%TEMPBUILD%\zlib-adler32.obj" "%TEMPBUILD%\zlib-compress.obj" "%TEMPBUILD%\zlib-crc32.obj" "%TEMPBUILD%\zlib-deflate.obj" "%TEMPBUILD%\zlib-trees.obj" "%TEMPBUILD%\zlib-zutil.obj" "%TEMPBUILD%\zlib-inflate.obj" "%TEMPBUILD%\zlib-inftrees.obj" "%TEMPBUILD%\zlib-inffast.obj" "%TEMPBUILD%\lzma.obj" "%TEMPBUILD%\overlay-identity-builder.obj" "%TEMPBUILD%\deployment-manager.obj" "%TEMPBUILD%\payload-crypto-builder.obj" "%TEMPBUILD%\icon-crinkler-packer.obj" "%TEMPBUILD%\embedded.res" "%TEMPBUILD%\builder.res" %COMMON% /DONEKB_BUILDER_ONLY /Fo"%TEMPBUILD%\builder.obj" /Fd"%TEMPBUILD%\builder.pdb" /Fe"%TEMPBUILD%\1KB.exe" /link %LINKCOMMON% /HIGHENTROPYVA /SUBSYSTEM:CONSOLE || goto :failed
 
 rem Publish conventional, unpacked builder/runtime binaries. Bootstrap packing
 rem above is unchanged. Keep the runtime endpoint and installed filename intact.

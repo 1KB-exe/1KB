@@ -5,6 +5,9 @@
 #include <vector>
 #include "payload-crypto.h"
 
+enum class LauncherMode { Tiny, Conventional };
+enum class IconMode { None, Tiny, Conventional };
+
 struct LauncherOverlay {
     std::wstring appId;
     PayloadEncryption encryption = PayloadEncryption::None;
@@ -23,5 +26,5 @@ bool DownloadLauncherUrl(const std::wstring& url, std::vector<char>& bytes, uint
 bool ReadDeploymentLauncherOverlay(const std::wstring& path, LauncherOverlay& overlay);
 bool IsConsoleApplicationExecutable(const std::wstring& path);
 bool GenerateDeploymentLauncher(const std::wstring& application, const std::wstring& output, const std::wstring& appId,
-                                bool removeIcon, bool detachConsole, PayloadEncryption encryption,
+                                LauncherMode mode, bool removeIcon, bool detachConsole, PayloadEncryption encryption,
                                 const uint8_t secret[PayloadSecretBytes], std::wstring& error);

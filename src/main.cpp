@@ -36,7 +36,6 @@ struct Paths { std::wstring root,versions,current,updateState; };
 using Version=RuntimeSupport::Version;
 struct HttpValidators {std::wstring etag,lastModified;};
 enum class UpdateMode : DWORD { No=0, Yes=1, Restart=2 };
-enum class IconMode { Small,None };
 enum class AppProvider { Github,DirectUrl };
 struct SourceInfo {std::wstring url,host,path,query;INTERNET_PORT port=0;bool https=false;};
 struct AppIdentity {AppProvider provider=AppProvider::DirectUrl;std::wstring appId,owner,repository,appKey,relativeDirectory,mutexKey;SourceInfo source;};
@@ -50,6 +49,8 @@ constexpr WORD GuiCrinklerResourceId=104;
 constexpr WORD ConsoleCrinklerResourceId=105;
 constexpr WORD GuiIconCrinklerResourceId=106;
 constexpr WORD ConsoleIconCrinklerResourceId=107;
+constexpr WORD GuiConventionalResourceId=108;
+constexpr WORD ConsoleConventionalResourceId=109;
 // Runtime update/apply serialization reuses the recovery URL as its object name.
 constexpr const wchar_t* RuntimeMutexName=LauncherRuntimeDownloadUrl;
 using EmbeddedConfig=LauncherOverlay;
@@ -60,7 +61,7 @@ static std::wstring gLauncherPath;
 static LauncherOverlay gLauncherOverlay;
 static std::wstring gAppArguments;
 static bool gPersistenceWarningShown=false;
-static bool gConsoleLauncher=false,gBackgroundUpdate=false,gRuntimeUpdate=false,gRuntimeApply=false;
+static bool gConsoleLauncher=false,gBackgroundUpdate=false,gRuntimeUpdate=false,gRuntimeApply=false,gRuntimeApplyConventional=false;
 static DWORD gRuntimeApplyParent=0;
 static HttpValidators gRuntimeApplyValidators;
 #ifdef ONEKB_RUNTIME_TESTS
@@ -169,13 +170,14 @@ static bool ReadLauncherOnce(const std::wstring& path,EmbeddedConfig& embedded,W
 #ifdef ONEKB_RUNTIME_ONLY
 static bool DecimalDword(const std::wstring& text,DWORD& value){if(text.empty())return false;unsigned long long n=0;for(wchar_t c:text){if(c<L'0'||c>L'9'||n>MAXDWORD/10ull)return false;n=n*10+(c-L'0');if(n>MAXDWORD)return false;}value=(DWORD)n;return value!=0;}
 static void DetectPrivateWorkerMode(){
-    std::wstring background,update,apply,etag,lastModified;
+    std::wstring background,update,apply,target,etag,lastModified;
     gBackgroundUpdate=EnvironmentValue(L"ONEKB_BACKGROUND",background)&&background==L"yes";
     gRuntimeUpdate=EnvironmentValue(L"ONEKB_RUNTIME_UPDATE",update)&&update==L"yes";
     gRuntimeApply=EnvironmentValue(L"ONEKB_RUNTIME_APPLY",apply)&&DecimalDword(apply,gRuntimeApplyParent);
+    gRuntimeApplyConventional=EnvironmentValue(L"ONEKB_RUNTIME_TARGET",target)&&target==L"conventional";
     if(EnvironmentValue(L"ONEKB_RUNTIME_ETAG",etag)&&!etag.empty()&&etag[0]==L'1')gRuntimeApplyValidators.etag=etag.substr(1);
     if(EnvironmentValue(L"ONEKB_RUNTIME_LAST_MODIFIED",lastModified)&&!lastModified.empty()&&lastModified[0]==L'1')gRuntimeApplyValidators.lastModified=lastModified.substr(1);
-    const wchar_t* privateVariables[]={L"ONEKB_PATH",L"ONEKB_BACKGROUND",L"ONEKB_RUNTIME_UPDATE",L"ONEKB_RUNTIME_APPLY",L"ONEKB_RUNTIME_ETAG",L"ONEKB_RUNTIME_LAST_MODIFIED"};
+    const wchar_t* privateVariables[]={L"ONEKB_PATH",L"ONEKB_BACKGROUND",L"ONEKB_RUNTIME_UPDATE",L"ONEKB_RUNTIME_APPLY",L"ONEKB_RUNTIME_TARGET",L"ONEKB_RUNTIME_ETAG",L"ONEKB_RUNTIME_LAST_MODIFIED"};
     for(auto name:privateVariables)SetEnvironmentVariableW(name,nullptr);
 }
 #endif
@@ -306,11 +308,12 @@ static bool StopInvokingInstalledLauncher(){std::wstring installed=InstalledLaun
 static int UninstallMain(){if(!InitPaths())return 1;HANDLE update=CreateMutexW(nullptr,FALSE,ObjectName(L"_LauncherUpdate").c_str()),launch=CreateMutexW(nullptr,FALSE,ObjectName(L"_LauncherLaunch").c_str());if(!update||!launch){if(update)CloseHandle(update);if(launch)CloseHandle(launch);return 1;}DWORD updateLock=WaitForSingleObject(update,INFINITE),launchLock=(updateLock==WAIT_OBJECT_0||updateLock==WAIT_ABANDONED)?WaitForSingleObject(launch,INFINITE):WAIT_FAILED;bool ownsUpdate=updateLock==WAIT_OBJECT_0||updateLock==WAIT_ABANDONED,ownsLaunch=launchLock==WAIT_OBJECT_0||launchLock==WAIT_ABANDONED,ok=ownsUpdate&&ownsLaunch;
     gConfigurationMutex=CreateMutexW(nullptr,FALSE,ObjectName(L"_LauncherConfiguration").c_str());if(gConfigurationMutex)LoadPersistedOverrides();std::wstring current;if(ok&&CurrentValid(current)&&DirectoryRunning(g.versions+L"\\"+current)){LaunchedProcess running;ok=TrackRunningApplication(AppPath(current),current,running)&&StopTrackedApplication(running);}if(ok)ok=StopInvokingInstalledLauncher();for(unsigned i=0;ok&&DirectoryRunning(g.root)&&i<50;++i)Sleep(100);if(ok&&DirectoryRunning(g.root))ok=false;if(ok){RemoveWindowsIntegration();ok=RuntimeSupport::DeleteTree(g.root);}if(ownsLaunch)ReleaseMutex(launch);if(ownsUpdate)ReleaseMutex(update);CloseHandle(launch);CloseHandle(update);if(gConfigurationMutex){CloseHandle(gConfigurationMutex);gConfigurationMutex=nullptr;}if(!ok)MessageBoxW(nullptr,L"The application is still running or its installation could not be removed.",cfg.displayName.c_str(),MB_ICONERROR);return ok?0:1;}
 
-struct RuntimeLocations {std::wstring local,state,canonical,updateState,checked;};
-static bool GetRuntimeLocations(RuntimeLocations& p){if(!EnvironmentValue(L"LOCALAPPDATA",p.local)){PWSTR local=nullptr;if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_CREATE,nullptr,&local)))return false;p.local=local;CoTaskMemFree(local);}std::wstring temp;if(!EnvironmentValue(L"TMP",temp))return false;p.state=p.local+L"\\1kb";p.canonical=temp+((temp.back()==L'\\'||temp.back()==L'/')?L"r":L"\\r");p.updateState=p.state+L"\\1kb.ini";p.checked=p.state+L"\\last-runtime-update-check.txt";return EnsureDir(p.state);}
+struct RuntimeLocations {std::wstring local,state,canonical,conventional,updateState,checked;};
+static bool GetRuntimeLocations(RuntimeLocations& p){if(!EnvironmentValue(L"LOCALAPPDATA",p.local)){PWSTR local=nullptr;if(FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,KF_FLAG_CREATE,nullptr,&local)))return false;p.local=local;CoTaskMemFree(local);}std::wstring temp;if(!EnvironmentValue(L"TMP",temp))return false;p.state=p.local+L"\\1kb";p.canonical=temp+((temp.back()==L'\\'||temp.back()==L'/')?L"r":L"\\r");p.conventional=p.state+L"\\1KB-runtime.exe";p.updateState=p.state+L"\\1kb.ini";p.checked=p.state+L"\\last-runtime-update-check.txt";return EnsureDir(p.state);}
 static HttpValidators ReadRuntimeValidators(const std::wstring& path){std::vector<char> bytes;UpdateMode ignored=UpdateMode::No;HttpValidators validators;if(ReadBytes(path,Limits::MaxUpdateConfigurationSize,bytes)&&ParseUpdateState(bytes,ignored,validators))return validators;return HttpValidators{};}
 static bool RuntimeTemporaryName(const std::wstring& name){return name.rfind(L"runtime-update-",0)==0||name.rfind(L"runtime-install-",0)==0;}
 static void CleanupRuntimeTemporaryFiles(const std::wstring& state,const wchar_t* skip=nullptr){WIN32_FIND_DATAW f{};HANDLE search=FindFirstFileW((state+L"\\runtime-*.tmp").c_str(),&f);if(search==INVALID_HANDLE_VALUE)return;do{std::wstring path=state+L"\\"+f.cFileName;if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&RuntimeTemporaryName(f.cFileName)&&(!skip||_wcsicmp(path.c_str(),skip)))DeleteFileW(path.c_str());}while(FindNextFileW(search,&f));FindClose(search);}
+static bool ConventionalInstalledRuntime(){RuntimeLocations paths;wchar_t self[32768]{};return GetRuntimeLocations(paths)&&GetModuleFileNameW(nullptr,self,_countof(self))&&_wcsicmp(self,paths.conventional.c_str())==0;}
 static std::wstring RuntimeApplyEvent(const wchar_t* kind,DWORD parent){return L"Local\\OneKBRuntimeApply"+std::wstring(kind)+L"_"+std::to_wstring(parent);}
 static int RuntimeApplyMain(){
     HANDLE parent=OpenProcess(SYNCHRONIZE,FALSE,gRuntimeApplyParent);if(!parent)return 1;
@@ -320,27 +323,29 @@ static int RuntimeApplyMain(){
     bool ok=WaitForSingleObject(parent,INFINITE)==WAIT_OBJECT_0;CloseHandle(parent);RuntimeLocations paths;wchar_t self[32768]{};ok=ok&&GetModuleFileNameW(nullptr,self,_countof(self))>0&&GetRuntimeLocations(paths);if(ok)CleanupRuntimeTemporaryFiles(paths.state,self);
     std::wstring install;if(ok){install=paths.state+L"\\runtime-install-"+std::to_wstring(GetCurrentProcessId())+L".tmp";DeleteFileW(install.c_str());ok=CopyFileW(self,install.c_str(),FALSE)!=FALSE;}
     if(ok){HANDLE file=CreateFileW(install.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,nullptr);ok=file!=INVALID_HANDLE_VALUE;if(ok){ok=FlushFileBuffers(file)!=FALSE;CloseHandle(file);}ok=ok&&ValidLauncherRuntime(install);}
-    if(ok)ok=MoveFileExW(install.c_str(),paths.canonical.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;
+    if(ok){const std::wstring& target=gRuntimeApplyConventional?paths.conventional:paths.canonical;if(gRuntimeApplyConventional){for(unsigned attempt=0;!(ok=MoveFileExW(install.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE)&&attempt<599;++attempt){DWORD error=GetLastError();if(error!=ERROR_ACCESS_DENIED&&error!=ERROR_SHARING_VIOLATION&&error!=ERROR_LOCK_VIOLATION)break;Sleep(50);}}else ok=MoveFileExW(install.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;}
     if(ok)WriteUpdateState(paths.updateState,false,UpdateMode::No,gRuntimeApplyValidators);
     if(!install.empty())DeleteFileW(install.c_str());ReleaseMutex(mutex);CloseHandle(acquired);CloseHandle(ready);CloseHandle(mutex);return ok?0:1;
 }
 static void RuntimeStartupCleanup(){RuntimeLocations paths;if(!GetRuntimeLocations(paths))return;HANDLE mutex=CreateMutexW(nullptr,FALSE,RuntimeMutexName);if(!mutex)return;DWORD lock=WaitForSingleObject(mutex,INFINITE);if(lock==WAIT_OBJECT_0||lock==WAIT_ABANDONED){CleanupRuntimeTemporaryFiles(paths.state);ReleaseMutex(mutex);}CloseHandle(mutex);}
 static void PromoteRecoveryRuntime(){
+    if(ConventionalInstalledRuntime())return;
     wchar_t self[32768]{};RuntimeLocations paths;if(!GetModuleFileNameW(nullptr,self,_countof(self))||!GetRuntimeLocations(paths)||!_wcsicmp(self,paths.canonical.c_str()))return;
     HANDLE mutex=CreateMutexW(nullptr,FALSE,RuntimeMutexName);if(!mutex)return;DWORD lock=WaitForSingleObject(mutex,INFINITE);bool owns=lock==WAIT_OBJECT_0||lock==WAIT_ABANDONED;if(!owns){CloseHandle(mutex);return;}
     std::wstring install=paths.state+L"\\runtime-install-"+std::to_wstring(GetCurrentProcessId())+L".tmp";DeleteFileW(install.c_str());bool ok=ValidLauncherRuntime(self)&&CopyFileW(self,install.c_str(),FALSE)!=FALSE;
     if(ok){HANDLE file=CreateFileW(install.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_WRITE_THROUGH,nullptr);ok=file!=INVALID_HANDLE_VALUE;if(ok){ok=FlushFileBuffers(file)!=FALSE;CloseHandle(file);}ok=ok&&ValidLauncherRuntime(install);}
     if(ok)ok=MoveFileExW(install.c_str(),paths.canonical.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE;if(!ok)DeleteFileW(install.c_str());ReleaseMutex(mutex);CloseHandle(mutex);
 }
-static bool StartRuntimeApply(const std::wstring& candidate,const HttpValidators& validators,HANDLE mutex,bool& owns){
+static bool StartRuntimeApply(const std::wstring& candidate,const HttpValidators& validators,HANDLE mutex,bool& owns,bool conventional){
     DWORD parentId=GetCurrentProcessId();HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,RuntimeApplyEvent(L"Ready",parentId).c_str());HANDLE acquired=CreateEventW(nullptr,TRUE,FALSE,RuntimeApplyEvent(L"Acquired",parentId).c_str());if(!ready||!acquired){if(ready)CloseHandle(ready);if(acquired)CloseHandle(acquired);return false;}
     std::wstring parentText=std::to_wstring(parentId),etagText=L"1"+validators.etag,lastModifiedText=L"1"+validators.lastModified,command=L"\""+candidate+L"\"";std::vector<wchar_t> mutableCommand(command.begin(),command.end());mutableCommand.push_back(0);
-    bool environment=SetEnvironmentVariableW(L"ONEKB_RUNTIME_APPLY",parentText.c_str())&&SetEnvironmentVariableW(L"ONEKB_RUNTIME_ETAG",etagText.c_str())&&SetEnvironmentVariableW(L"ONEKB_RUNTIME_LAST_MODIFIED",lastModifiedText.c_str());STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION process{};bool started=environment&&CreateProcessW(candidate.c_str(),mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process);SetEnvironmentVariableW(L"ONEKB_RUNTIME_APPLY",nullptr);SetEnvironmentVariableW(L"ONEKB_RUNTIME_ETAG",nullptr);SetEnvironmentVariableW(L"ONEKB_RUNTIME_LAST_MODIFIED",nullptr);
+    bool environment=SetEnvironmentVariableW(L"ONEKB_RUNTIME_APPLY",parentText.c_str())&&SetEnvironmentVariableW(L"ONEKB_RUNTIME_ETAG",etagText.c_str())&&SetEnvironmentVariableW(L"ONEKB_RUNTIME_LAST_MODIFIED",lastModifiedText.c_str())&&(!conventional||SetEnvironmentVariableW(L"ONEKB_RUNTIME_TARGET",L"conventional"));STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_FORCEOFFFEEDBACK;PROCESS_INFORMATION process{};bool started=environment&&CreateProcessW(candidate.c_str(),mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process);SetEnvironmentVariableW(L"ONEKB_RUNTIME_APPLY",nullptr);SetEnvironmentVariableW(L"ONEKB_RUNTIME_TARGET",nullptr);SetEnvironmentVariableW(L"ONEKB_RUNTIME_ETAG",nullptr);SetEnvironmentVariableW(L"ONEKB_RUNTIME_LAST_MODIFIED",nullptr);
     bool handed=false;if(started){CloseHandle(process.hThread);HANDLE waits[]={ready,process.hProcess};DWORD wait=WaitForMultipleObjects(2,waits,FALSE,10000);if(wait==WAIT_OBJECT_0){ReleaseMutex(mutex);owns=false;HANDLE handoff[]={acquired,process.hProcess};handed=WaitForMultipleObjects(2,handoff,FALSE,30000)==WAIT_OBJECT_0;}CloseHandle(process.hProcess);}CloseHandle(acquired);CloseHandle(ready);return handed;
 }
 #endif
 static void UpdateLauncherRuntime(){
 #ifdef ONEKB_RUNTIME_ONLY
+    bool conventional=ConventionalInstalledRuntime();
     RuntimeLocations paths;if(!GetRuntimeLocations(paths))return;HANDLE mutex=CreateMutexW(nullptr,FALSE,RuntimeMutexName);if(!mutex)return;DWORD lock=WaitForSingleObject(mutex,0);bool owns=lock==WAIT_OBJECT_0||lock==WAIT_ABANDONED;if(!owns){CloseHandle(mutex);return;}CleanupRuntimeTemporaryFiles(paths.state);
     if(RecentlyWritten(paths.checked,Limits::RuntimeUpdateCheckIntervalMs)||!AtomicWriteLine(paths.checked,L"1")){ReleaseMutex(mutex);CloseHandle(mutex);return;}
     std::wstring downloaded=paths.state+L"\\runtime-update-"+std::to_wstring(GetCurrentProcessId())+L".tmp";DeleteFileW(downloaded.c_str());HttpValidators validators=ReadRuntimeValidators(paths.updateState),responseValidators;std::wstring headers=ConditionalHeaders(validators);
@@ -352,7 +357,7 @@ static void UpdateLauncherRuntime(){
     gLastHttpStatus=0;bool responseOk=HttpGetUrl(updateUrl,nullptr,&downloaded,Limits::MaxLauncherSize,Limits::DownloadTimeoutMs,headers.empty()?nullptr:headers.c_str(),&responseValidators);if(!responseOk&&gLastHttpStatus==304){DeleteFileW(downloaded.c_str());ReleaseMutex(mutex);CloseHandle(mutex);return;}
     wchar_t active[32768]{};bool haveActive=GetModuleFileNameW(nullptr,active,_countof(active))>0;bool valid=responseOk&&ValidLauncherRuntime(downloaded);
     if(valid&&haveActive&&SameFileBytes(downloaded,active)){DeleteFileW(downloaded.c_str());WriteUpdateState(paths.updateState,false,UpdateMode::No,responseValidators);}
-    else if(valid)StartRuntimeApply(downloaded,responseValidators,mutex,owns);
+    else if(valid)StartRuntimeApply(downloaded,responseValidators,mutex,owns,conventional);
     else DeleteFileW(downloaded.c_str());
     if(owns)ReleaseMutex(mutex);CloseHandle(mutex);
 #endif
@@ -502,6 +507,32 @@ static BOOL CALLBACK CopySmallIconLanguage(HMODULE source,LPCWSTR,LPCWSTR name,W
 }
 static BOOL CALLBACK CopySmallIconName(HMODULE source,LPCWSTR,LPWSTR name,LONG_PTR value){EnumResourceLanguagesExW(source,RT_GROUP_ICON,name,CopySmallIconLanguage,value,RESOURCE_ENUM_LN,0);return FALSE;}
 static bool CopySmallIcon(HMODULE source,HANDLE update,size_t budget,bool& copied){IconOptimizer optimizer;IconCopyContext context{update,&optimizer,budget};SetLastError(ERROR_SUCCESS);EnumResourceNamesExW(source,RT_GROUP_ICON,CopySmallIconName,(LONG_PTR)&context,RESOURCE_ENUM_LN,0);copied=context.found;return context.ok;}
+struct ConventionalIconCandidate {GroupIconEntry entry{};std::vector<BYTE> bytes;IconPixels pixels;unsigned fidelity=0;bool full32=false;};
+struct ConventionalIconContext {IconOptimizer* optimizer;std::vector<ConventionalIconCandidate> images;};
+static unsigned AuthoredIconFidelity(const BYTE* bytes,DWORD size,const GroupIconEntry& entry,bool& full32){
+    static const BYTE signature[]={137,80,78,71,13,10,26,10};full32=false;if(size>=26&&!memcmp(bytes,signature,sizeof(signature))&&!memcmp(bytes+12,"IHDR",4)){unsigned depth=bytes[24],type=bytes[25],channels=type==6?4:type==2?3:type==4?2:1;full32=depth==8&&type==6;return depth*channels;}full32=entry.bitCount==32;return entry.bitCount;
+}
+static bool BetterConventionalIcon(const ConventionalIconCandidate& candidate,const ConventionalIconCandidate& current){
+    if(candidate.full32!=current.full32)return candidate.full32;if(candidate.fidelity!=current.fidelity)return candidate.fidelity>current.fidelity;if(candidate.pixels.bgra!=current.pixels.bgra)return candidate.pixels.bgra<current.pixels.bgra;return candidate.bytes<current.bytes;
+}
+static BOOL CALLBACK FindConventionalIconLanguage(HMODULE source,LPCWSTR,LPCWSTR name,WORD language,LONG_PTR value){
+    auto* context=(ConventionalIconContext*)value;HRSRC groupResource=FindResourceExW(source,RT_GROUP_ICON,name,language);DWORD groupSize=groupResource?SizeofResource(source,groupResource):0;HGLOBAL loaded=groupResource?LoadResource(source,groupResource):nullptr;const BYTE* group=loaded?(const BYTE*)LockResource(loaded):nullptr;if(!group||groupSize<sizeof(GroupIconHeader))return TRUE;const auto* header=(const GroupIconHeader*)group;if(header->reserved||header->type!=1||!header->count||groupSize<sizeof(*header)+(DWORD)header->count*sizeof(GroupIconEntry))return TRUE;const auto* entries=(const GroupIconEntry*)(group+sizeof(*header));
+    for(unsigned i=0;i<header->count;++i){GroupIconEntry entry=entries[i];HRSRC resource=FindResourceExW(source,RT_ICON,MAKEINTRESOURCEW(entry.resourceId),language);if(!resource)resource=FindResourceW(source,MAKEINTRESOURCEW(entry.resourceId),RT_ICON);DWORD size=resource?SizeofResource(source,resource):0;HGLOBAL iconLoaded=resource?LoadResource(source,resource):nullptr;const BYTE* icon=iconLoaded?(const BYTE*)LockResource(iconLoaded):nullptr;IconPixels pixels;if(!icon||!size||!context->optimizer->DecodeIcon(icon,size,entry,pixels)||!pixels.width||pixels.width!=pixels.height||pixels.width>256)continue;ConventionalIconCandidate candidate;candidate.entry=entry;candidate.bytes.assign(icon,icon+size);candidate.pixels=std::move(pixels);candidate.fidelity=AuthoredIconFidelity(icon,size,entry,candidate.full32);auto existing=std::find_if(context->images.begin(),context->images.end(),[&](const ConventionalIconCandidate& image){return image.pixels.width==candidate.pixels.width;});if(existing==context->images.end())context->images.push_back(std::move(candidate));else if(BetterConventionalIcon(candidate,*existing))*existing=std::move(candidate);}
+    return TRUE;
+}
+static BOOL CALLBACK FindConventionalIconName(HMODULE source,LPCWSTR,LPWSTR name,LONG_PTR value){EnumResourceLanguagesExW(source,RT_GROUP_ICON,name,FindConventionalIconLanguage,value,RESOURCE_ENUM_LN,0);return TRUE;}
+static bool CopyConventionalIcon(HMODULE source,HANDLE update,bool& copied){
+    IconOptimizer optimizer;ConventionalIconContext context{&optimizer};EnumResourceNamesExW(source,RT_GROUP_ICON,FindConventionalIconName,(LONG_PTR)&context,RESOURCE_ENUM_LN,0);std::sort(context.images.begin(),context.images.end(),[](const ConventionalIconCandidate& a,const ConventionalIconCandidate& b){return a.pixels.width<b.pixels.width;});
+    if(!context.images.empty()){unsigned smallest=context.images.front().pixels.width,largest=context.images.back().pixels.width;context.images.erase(std::remove_if(context.images.begin(),context.images.end(),[&](const ConventionalIconCandidate& image){unsigned d=image.pixels.width;bool standard=d==16||d==32||d==48;return d==256||(!standard&&d!=smallest&&d!=largest);}),context.images.end());}
+    copied=!context.images.empty();if(!copied)return true;GroupIconHeader header{0,1,(WORD)context.images.size()};std::vector<BYTE> group(sizeof(header)+context.images.size()*sizeof(GroupIconEntry));memcpy(group.data(),&header,sizeof(header));auto* entries=(GroupIconEntry*)(group.data()+sizeof(header));WORD id=1;
+    for(auto& image:context.images){
+#ifndef ONEKB_RUNTIME_ONLY
+        std::vector<BYTE> optimized;if(OptimizeTinyPng(image.pixels.width,image.pixels.height,image.pixels.bgra.data(),image.pixels.bgra.size(),optimized)){IconPixels decoded;if(optimizer.Decode(optimized.data(),optimized.size(),decoded)&&decoded.width==image.pixels.width&&decoded.height==image.pixels.height&&decoded.bgra==image.pixels.bgra&&optimized.size()<image.bytes.size())image.bytes.swap(optimized);}
+#endif
+        image.entry.width=image.pixels.width==256?0:(BYTE)image.pixels.width;image.entry.height=image.pixels.height==256?0:(BYTE)image.pixels.height;image.entry.colorCount=0;image.entry.reserved=0;image.entry.planes=1;image.entry.bitCount=32;image.entry.bytesInResource=(DWORD)image.bytes.size();image.entry.resourceId=id;entries[id-1]=image.entry;if(!UpdateResourceW(update,RT_ICON,MAKEINTRESOURCEW(id),MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US),image.bytes.data(),(DWORD)image.bytes.size()))return false;++id;
+    }
+    return UpdateResourceW(update,RT_GROUP_ICON,MAKEINTRESOURCEW(1),MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US),group.data(),(DWORD)group.size());
+}
 static bool WriteEmbeddedBinary(WORD id,const std::wstring& destination){HMODULE self=GetModuleHandleW(nullptr);HRSRC resource=FindResourceW(self,MAKEINTRESOURCEW(id),RT_RCDATA);if(!resource)return false;DWORD size=SizeofResource(self,resource);HGLOBAL loaded=LoadResource(self,resource);const void* bytes=loaded?LockResource(loaded):nullptr;if(!bytes)return false;HANDLE file=CreateFileW(destination.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)return false;DWORD written=0;bool ok=WriteFile(file,bytes,size,&written,nullptr)&&written==size;CloseHandle(file);if(!ok)DeleteFileW(destination.c_str());return ok;}
 static bool ReadResourceBytes(WORD id,std::vector<uint8_t>& out){HMODULE self=GetModuleHandleW(nullptr);HRSRC resource=FindResourceW(self,MAKEINTRESOURCEW(id),RT_RCDATA);DWORD size=resource?SizeofResource(self,resource):0;HGLOBAL loaded=resource?LoadResource(self,resource):nullptr;const void* bytes=loaded?LockResource(loaded):nullptr;if(!bytes||!size)return false;out.assign((const uint8_t*)bytes,(const uint8_t*)bytes+size);return true;}
 static size_t LauncherIconBudget(const EmbeddedConfig& config,bool console){
@@ -550,7 +581,7 @@ static bool PackCrinklerRepresentation(const std::wstring& target,WORD subsystem
 #endif
 static bool AppendOverlay(const std::wstring& path,const EmbeddedConfig& config){bool privateLauncher=config.encryption==PayloadEncryption::Launcher;std::vector<uint8_t> overlay;if(!OverlayIdentity::EncodeOverlayIdentity(config.appId,privateLauncher?config.secret:nullptr,privateLauncher?PayloadSecretBytes:0,ValidateCanonicalOverlayIdentity,overlay)){SetLastError(ERROR_INVALID_DATA);return false;}HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)return false;LARGE_INTEGER end{};bool ok=SetFilePointerEx(file,end,nullptr,FILE_END)!=FALSE;DWORD wrote=0;if(ok)ok=WriteFile(file,overlay.data(),(DWORD)overlay.size(),&wrote,nullptr)&&wrote==overlay.size();ok=ok&&FlushFileBuffers(file);DWORD error=ok?ERROR_SUCCESS:GetLastError();CloseHandle(file);if(!overlay.empty())SecureZeroMemory(overlay.data(),overlay.size());SetLastError(error);return ok;}
 static bool ReplaceLauncherFile(const std::wstring& temporary,const std::wstring& output){for(unsigned attempt=0;;++attempt){if(MoveFileExW(temporary.c_str(),output.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;DWORD error=GetLastError();if(attempt==39&&(error==ERROR_ACCESS_DENIED||error==ERROR_SHARING_VIOLATION||error==ERROR_LOCK_VIOLATION)){SetLastError(error);return false;}if(error!=ERROR_ACCESS_DENIED&&error!=ERROR_SHARING_VIOLATION&&error!=ERROR_LOCK_VIOLATION)return false;Sleep(50);}}
-static bool GenerateLauncher(const std::wstring& source,const std::wstring& output,const EmbeddedConfig& config,bool console,IconMode iconMode,std::wstring& failure){
+static bool GenerateTinyLauncher(const std::wstring& source,const std::wstring& output,const EmbeddedConfig& config,bool console,IconMode iconMode,std::wstring& failure){
     std::wstring temporary=output+L".tmp."+std::to_wstring(GetCurrentProcessId())+L".exe";DeleteFileW(temporary.c_str());failure=L"write the temporary launcher";SetLastError(ERROR_SUCCESS);
     if(!WriteEmbeddedBinary(console?ConsoleRuntimeTemplateResourceId:GuiRuntimeTemplateResourceId,temporary)){DWORD error=GetLastError();DeleteFileW(temporary.c_str());SetLastError(error?error:ERROR_WRITE_FAULT);return false;}
     bool ok=true,includedIcon=false;DWORD error=ERROR_SUCCESS;
@@ -559,10 +590,17 @@ static bool GenerateLauncher(const std::wstring& source,const std::wstring& outp
     if(ok){failure=L"replace the output file";if(!ReplaceLauncherFile(temporary,output)){ok=false;error=GetLastError();}}
     if(!ok)DeleteFileW(temporary.c_str());SetLastError(error);return ok;
 }
+static bool GenerateConventionalLauncher(const std::wstring& source,const std::wstring& output,const EmbeddedConfig& config,bool console,IconMode iconMode,std::wstring& failure){
+    std::wstring temporary=output+L".tmp."+std::to_wstring(GetCurrentProcessId())+L".exe";DeleteFileW(temporary.c_str());failure=L"write the conventional launcher";
+    bool ok=WriteEmbeddedBinary(console?ConsoleConventionalResourceId:GuiConventionalResourceId,temporary);DWORD error=ok?ERROR_SUCCESS:GetLastError();
+    if(ok){failure=L"set the conventional launcher icon";HMODULE app=iconMode==IconMode::Conventional?LoadLibraryExW(source.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE):nullptr;HANDLE update=BeginUpdateResourceW(temporary.c_str(),FALSE);bool copied=false;if(!update)ok=false;else{if(iconMode==IconMode::None){ok=UpdateResourceW(update,RT_GROUP_ICON,MAKEINTRESOURCEW(1),MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US),nullptr,0)&&UpdateResourceW(update,RT_ICON,MAKEINTRESOURCEW(1),MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US),nullptr,0);}else if(app)ok=CopyConventionalIcon(app,update,copied);if(!EndUpdateResourceW(update,!ok))ok=false;}if(app)FreeLibrary(app);if(!ok)error=GetLastError();}
+    if(ok){failure=L"finalize the conventional launcher";ok=AppendOverlay(temporary,config);EmbeddedConfig verified;WORD subsystem=0;if(ok)ok=ReadLauncherOnce(temporary,verified,subsystem)&&verified.appId==config.appId&&verified.encryption==config.encryption&&!memcmp(verified.secret,config.secret,PayloadSecretBytes)&&subsystem==(console?IMAGE_SUBSYSTEM_WINDOWS_CUI:IMAGE_SUBSYSTEM_WINDOWS_GUI);SecureZeroMemory(verified.secret,PayloadSecretBytes);if(!ok){error=GetLastError();if(!error)error=ERROR_BAD_EXE_FORMAT;}}
+    if(ok){failure=L"replace the output file";ok=ReplaceLauncherFile(temporary,output);if(!ok)error=GetLastError();}if(!ok)DeleteFileW(temporary.c_str());SetLastError(error);return ok;
+}
 bool NormalizeLauncherAppId(const std::wstring& input,std::wstring& appId,bool& github,std::wstring& repository,std::wstring& appKey){AppIdentity identity;if(!ParseAppId(input,identity))return false;appId=identity.appId;github=identity.provider==AppProvider::Github;repository=github?identity.owner+L"/"+identity.repository:L"";appKey=github?identity.appKey:L"";return true;}
 bool LauncherAppRelativeDirectory(const std::wstring& appId,std::wstring& relativeDirectory){AppIdentity identity;if(!ParseAppId(appId,identity)||identity.appId!=appId)return false;relativeDirectory=identity.relativeDirectory;return true;}
 bool ReadDeploymentLauncherOverlay(const std::wstring& path,LauncherOverlay& overlay){return ReadEmbeddedFile(path,overlay);}
-bool GenerateDeploymentLauncher(const std::wstring& application,const std::wstring& output,const std::wstring& appId,bool removeIcon,bool detachConsole,PayloadEncryption encryption,const uint8_t secret[PayloadSecretBytes],std::wstring& error){AppIdentity identity;if(!ParseAppId(appId,identity)||identity.appId!=appId){error=L"The application ID is invalid.";return false;}if(encryption==PayloadEncryption::Launcher&&!secret){error=L"The private launcher encryption secret is unavailable.";return false;}WORD subsystem=0;if(!ExecutableSubsystem(application,subsystem)){error=L"The release application executable is invalid.";return false;}EmbeddedConfig config;config.appId=appId;config.encryption=encryption;if(secret)memcpy(config.secret,secret,PayloadSecretBytes);std::wstring operation;bool generated=GenerateLauncher(application,output,config,subsystem==IMAGE_SUBSYSTEM_WINDOWS_CUI&&!detachConsole,removeIcon?IconMode::None:IconMode::Small,operation);SecureZeroMemory(config.secret,PayloadSecretBytes);if(generated)return true;DWORD code=GetLastError();error=L"Could not "+operation+L" (Windows error "+std::to_wstring(code)+L").";return false;}
+bool GenerateDeploymentLauncher(const std::wstring& application,const std::wstring& output,const std::wstring& appId,LauncherMode mode,bool removeIcon,bool detachConsole,PayloadEncryption encryption,const uint8_t secret[PayloadSecretBytes],std::wstring& error){AppIdentity identity;if(!ParseAppId(appId,identity)||identity.appId!=appId){error=L"The application ID is invalid.";return false;}if(encryption==PayloadEncryption::Launcher&&!secret){error=L"The private launcher encryption secret is unavailable.";return false;}WORD subsystem=0;if(!ExecutableSubsystem(application,subsystem)){error=L"The release application executable is invalid.";return false;}EmbeddedConfig config;config.appId=appId;config.encryption=encryption;if(secret)memcpy(config.secret,secret,PayloadSecretBytes);bool console=subsystem==IMAGE_SUBSYSTEM_WINDOWS_CUI&&!detachConsole;IconMode iconMode=removeIcon?IconMode::None:(mode==LauncherMode::Tiny?IconMode::Tiny:IconMode::Conventional);std::wstring operation;bool generated=mode==LauncherMode::Tiny?GenerateTinyLauncher(application,output,config,console,iconMode,operation):GenerateConventionalLauncher(application,output,config,console,iconMode,operation);SecureZeroMemory(config.secret,PayloadSecretBytes);if(generated)return true;DWORD code=GetLastError();error=L"Could not "+operation+L" (Windows error "+std::to_wstring(code)+L").";return false;}
 static int LauncherMain(){
     if(!InitPaths()){MessageBoxW(nullptr,L"Cannot create the per-user application directory.",cfg.displayName.c_str(),MB_ICONERROR);return 1;}
     HANDLE updateMutex=CreateMutexW(nullptr,FALSE,ObjectName(L"_LauncherUpdate").c_str());if(!updateMutex)return 1;
@@ -600,7 +638,25 @@ if(EnvironmentValue(L"ONEKB_RUNTIME_TEST_UPDATE",gRuntimeTestUrl)){SetEnvironmen
 #endif
 if(arguments)gAppArguments=arguments;std::wstring startupError;if(!LoadRuntimeConfig(startupError)){MessageBoxW(nullptr,startupError.c_str(),L"1KB.exe Runtime",MB_OK|MB_ICONERROR);return 1;}int result=0;if(!gRuntimeUpdate&&!gBackgroundUpdate&&ExactUninstallInvocation())result=UninstallMain();else if(gRuntimeUpdate)UpdateLauncherRuntime();else if(gBackgroundUpdate)result=BackgroundUpdateMain();else{if(gConsoleLauncher)AttachConsole(ATTACH_PARENT_PROCESS);result=LauncherMain();}SecureZeroMemory(gLauncherOverlay.secret,PayloadSecretBytes);return result;}
 #else
+class BuilderInstance {
+    HANDLE mutex=nullptr,activate=nullptr,stop=nullptr,thread=nullptr;
+    static DWORD WINAPI WaitForActivation(void* value){
+        auto* instance=(BuilderInstance*)value;HANDLE handles[]={instance->stop,instance->activate};
+        for(;;){DWORD result=WaitForMultipleObjects(2,handles,FALSE,INFINITE);if(result==WAIT_OBJECT_0)break;if(result!=WAIT_OBJECT_0+1)break;HWND window=GetConsoleWindow();if(window){ShowWindow(window,SW_RESTORE);SetForegroundWindow(window);FlashWindow(window,TRUE);}}
+        return 0;
+    }
+public:
+    enum class Result { Primary,Activated,Failed };
+    Result Start(){
+        activate=CreateEventW(nullptr,FALSE,FALSE,L"Local\\OneKB.Builder.Activate.1");if(!activate)return Result::Failed;
+        mutex=CreateMutexW(nullptr,FALSE,L"Local\\OneKB.Builder.Instance.1");if(!mutex)return Result::Failed;bool exists=GetLastError()==ERROR_ALREADY_EXISTS;
+        if(exists){SetEvent(activate);return Result::Activated;}
+        stop=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!stop)return Result::Failed;thread=CreateThread(nullptr,0,WaitForActivation,this,0,nullptr);return thread?Result::Primary:Result::Failed;
+    }
+    ~BuilderInstance(){if(stop)SetEvent(stop);if(thread){WaitForSingleObject(thread,INFINITE);CloseHandle(thread);}if(stop)CloseHandle(stop);if(mutex)CloseHandle(mutex);if(activate)CloseHandle(activate);}
+};
 int wmain(int argc,wchar_t** argv){
+    BuilderInstance instance;BuilderInstance::Result instanceResult=instance.Start();if(instanceResult==BuilderInstance::Result::Activated)return 0;if(instanceResult==BuilderInstance::Result::Failed){fwprintf(stderr,L"Error: could not initialize the 1KB.exe builder instance.\n");return 1;}
     int result=0;
     if(argc==1)result=DeploymentManagerMain();
     else if(argc==2){wchar_t full[32768]{};DWORD n=GetFullPathNameW(argv[1],_countof(full),full,nullptr);DWORD attributes=n&&n<_countof(full)?GetFileAttributesW(full):INVALID_FILE_ATTRIBUTES;if(attributes==INVALID_FILE_ATTRIBUTES){fwprintf(stderr,L"Error: expected an existing release EXE, ZIP, folder, or generated launcher.\n");result=2;}else{std::wstring path(full,n);EmbeddedConfig embedded;if(!(attributes&FILE_ATTRIBUTE_DIRECTORY)&&ReadEmbeddedForInspection(path,embedded)){result=DeploymentManagerOpenLauncher(embedded.appId.c_str());SecureZeroMemory(embedded.secret,PayloadSecretBytes);}else result=DeploymentManagerAddDroppedPath(path.c_str());}}

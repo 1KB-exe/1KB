@@ -44,6 +44,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             body = server.package
+        elif self.path == "/runtime.exe":
+            server.runtime_requests += 1
+            body = server.runtime
         else:
             self.send_response(404)
             self.end_headers()
@@ -126,7 +129,43 @@ def build_launcher(builder, application, local, app_id):
     launcher = records[0].parent / f"{application.stem}.exe"
     assert launcher.exists() and launcher.stat().st_size <= 1024
     assert "console_mode=" not in records[0].read_text()
+    assert "1kb=" not in records[0].read_text()
     return launcher, env
+
+
+def rebuild_with_settings(builder, application, local, app_id, *settings):
+    launcher, env = build_launcher(builder, application, local, app_id)
+    record = next((local / "1kb").rglob("app.ini"))
+    with record.open("a") as config:
+        for setting in settings:
+            config.write(setting + "\n")
+    result = subprocess.run(
+        [str(builder), str(application)], env=env, input="3\n\nq\nq\n",
+        capture_output=True, text=True, errors="replace", timeout=120,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    return launcher
+
+
+def check_conventional_icons(builder, authored, largest, no_icon, root, app_id):
+    authored_local = root / "authored-icons"
+    authored_local.mkdir()
+    launcher = rebuild_with_settings(builder, authored, authored_local, app_id, "1kb=no")
+    largest_local = root / "largest-icon"
+    largest_local.mkdir()
+    old_style = rebuild_with_settings(builder, largest, largest_local, app_id, "1kb=no")
+    fallback_local = root / "icon-fallback"
+    fallback_local.mkdir()
+    fallback = rebuild_with_settings(builder, no_icon, fallback_local, app_id, "1kb=no")
+    removed_local = root / "icons-removed"
+    removed_local.mkdir()
+    removed = rebuild_with_settings(builder, authored, removed_local, app_id, "1kb=no", "remove_icon=yes")
+    subprocess.run([
+        "py", "-3", str(Path(__file__).with_name("conventional_icon_test.py")),
+        "--authored", str(authored), "--launcher", str(launcher),
+        "--fallback", str(fallback), "--removed", str(removed),
+    ], check=True, timeout=60)
+    print(f"conventional fixture bytes before/after: {old_style.stat().st_size}/{launcher.stat().st_size}")
 
 
 def check_github_identity_casing(builder, application, root):
@@ -151,6 +190,68 @@ def check_github_identity_casing(builder, application, root):
     assert launchers[0] == launchers[1] == launchers[2]
 
 
+def build_conventional_launcher(builder, application, runtime, local, app_id, server):
+    launcher, env = build_launcher(builder, application, local, app_id)
+    print(f"tiny launcher bytes: {launcher.stat().st_size}")
+    application_bytes = application.read_bytes()
+    application_pe = int.from_bytes(application_bytes[0x3c:0x40], "little")
+    console = int.from_bytes(application_bytes[application_pe + 92:application_pe + 94], "little") == 3
+    tiny_row, save_row = (5, 8) if console else (4, 7)
+    result = subprocess.run(
+        [str(builder), str(application)], env=env,
+        input=f"2\n{tiny_row}\nno\n{save_row}\n\nq\nq\n", capture_output=True,
+        text=True, errors="replace", timeout=60,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    config = next((local / "1kb").rglob("app.ini"))
+    assert config.read_text().count("1kb=no\n") == 1
+    data = launcher.read_bytes()
+    pe_offset = int.from_bytes(data[0x3c:0x40], "little")
+    sections = int.from_bytes(data[pe_offset + 6:pe_offset + 8], "little")
+    characteristics = int.from_bytes(data[pe_offset + 22:pe_offset + 24], "little")
+    optional = pe_offset + 24
+    dll_characteristics = int.from_bytes(data[optional + 70:optional + 72], "little")
+    assert data[:2] == b"MZ" and data[pe_offset:pe_offset + 4] == b"PE\0\0"
+    assert pe_offset >= 0x40 and sections > 0
+    assert characteristics & 2
+    assert dll_characteristics & 0x40 and dll_characteristics & 0x100
+    assert int.from_bytes(data[optional + 68:optional + 70], "little") == (3 if console else 2)
+    assert "1KB.exe conventional application launcher".encode("utf-16-le") in data
+    product_version = (Path(__file__).parents[1] / "VERSION").read_text().strip()
+    assert product_version.encode("utf-16-le") in data
+    assert b"requestedExecutionLevel" in data and len(data) > 1024
+
+    # A valid stable runtime is used directly without a signature sidecar or
+    # any fallback to the tiny runtime location.
+    stable_dir = local / "1KB"
+    stable_dir.mkdir(exist_ok=True)
+    stable = stable_dir / "1KB-runtime.exe"
+    shutil.copy2(runtime, stable)
+    (stable_dir / "last-runtime-update-check.txt").write_text("1\n")
+    output = local / "conventional-output.txt"
+    env["BOOTSTRAP_TEST_OUTPUT"] = str(output)
+    launched = subprocess.run([str(launcher), "conventional launch"], env=env, timeout=40)
+    assert launched.returncode == 37 and output.exists()
+    assert "conventional launch" in output.read_text(encoding="utf-16-le")
+    assert not (stable_dir / "1KB-runtime.sig").exists()
+    assert not (local / "r").exists()
+    time.sleep(1)  # let the launcher's no-op runtime-update worker release its mutex
+
+    # Runtime self-update uses the existing helper handoff, but targets the
+    # LocalAppData stable file rather than %TMP%\\r.
+    (stable_dir / "last-runtime-update-check.txt").unlink(missing_ok=True)
+    server.runtime = runtime.read_bytes() + b"CONVENTIONAL-UPDATE"
+    before = server.runtime_requests
+    update_env = env.copy()
+    update_env["ONEKB_RUNTIME_TEST_UPDATE"] = f"http://localhost:{server.server_port}/runtime.exe"
+    assert subprocess.run([str(stable)], env=update_env, timeout=40).returncode == 0
+    updated = wait_for(lambda: stable.exists() and stable.read_bytes().endswith(b"CONVENTIONAL-UPDATE"))
+    assert updated, (server.runtime_requests, [path.name for path in stable_dir.iterdir()])
+    assert server.runtime_requests == before + 1
+    assert not (local / "r").exists()
+    return launcher
+
+
 def detach_console_launcher(builder, application, local):
     env = os.environ.copy()
     env["LOCALAPPDATA"] = str(local)
@@ -158,7 +259,7 @@ def detach_console_launcher(builder, application, local):
     # Open the remembered app, edit Console behavior, then save and rebuild.
     result = subprocess.run(
         [str(builder), str(application)], env=env,
-        input="2\n4\ndetached\n7\n\nq\nq\n", capture_output=True,
+        input="2\n4\ndetached\n8\n\nq\nq\n", capture_output=True,
         text=True, errors="replace", timeout=60,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -174,7 +275,7 @@ def change_release_to_gui(builder, old_application, gui_application, local):
     env["TMP"] = str(local)
     result = subprocess.run(
         [str(builder), str(old_application)], env=env,
-        input=f"2\n2\n{gui_application}\n6\n\nq\nq\n",
+        input=f"2\n2\n{gui_application}\n7\n\nq\nq\n",
         capture_output=True, text=True, errors="replace", timeout=60,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -197,6 +298,8 @@ def main():
     parser.add_argument("--capture-runtime", required=True)
     parser.add_argument("--gui-runtime", required=True)
     parser.add_argument("--no-icon-runtime", required=True)
+    parser.add_argument("--authored-icons", required=True)
+    parser.add_argument("--largest-icon", required=True)
     parser.add_argument("--test-runtime", required=True)
     args = parser.parse_args()
     cleanup_test_integrations()
@@ -204,11 +307,14 @@ def main():
     capture = Path(args.capture_runtime).resolve()
     gui = Path(args.gui_runtime).resolve()
     no_icon = Path(args.no_icon_runtime).resolve()
+    authored = Path(args.authored_icons).resolve()
+    largest = Path(args.largest_icon).resolve()
     runtime = Path(args.test_runtime).resolve()
 
     server = Server(("127.0.0.1", 0), Handler)
     server.application = capture.read_bytes()
     server.application_requests = 0
+    server.runtime_requests = 0
     server.fail_application = False
     server.version = "1.2.3"
     server.updates = "background"
@@ -243,6 +349,19 @@ def main():
 
             # Display casing never changes GitHub identity, storage, or launcher bytes.
             check_github_identity_casing(builder, capture, root)
+
+            # Conventional launchers retain the standard Windows icon sizes,
+            # retain the template fallback, and can remove all icon resources.
+            check_conventional_icons(builder, authored, largest, no_icon, root, app_id)
+
+            # The non-default mode persists explicitly and produces an ordinary,
+            # protected PE with honest launcher resources rather than Crinkler output.
+            conventional_local = root / "conventional"
+            conventional_local.mkdir()
+            conventional_launcher = build_conventional_launcher(
+                builder, capture, runtime, conventional_local, app_id, server
+            )
+            print(f"conventional launcher bytes: {conventional_launcher.stat().st_size}")
 
             # A console launcher must install, forward argv and runtime state,
             # preserve standard handles, and return the application's exit code.
