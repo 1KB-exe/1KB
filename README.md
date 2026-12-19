@@ -22,8 +22,8 @@ Turn your app into a self-updating 1KB.exe
 - 1KB.exe's code signature is many times larger than the program it signs
 - 1KB.exe's build script is larger than the program it builds
 - The average 32x32 exe icon alone is bigger than 1KB.exe
-- A conventional .exe exceeds 1KB even with just one byte of code and one byte of icon data, due to 512 byte alignment and padding
-- A 1.44MB floppy can store a maximum of 2,692 files. 1KB.exe fits in its 512 sector size, allowing 2,692 seperate program launchers to fit on 1 floppy
+- A typical .exe exceeds 1KB even with just 1 byte of code and icon data, due to alignment and padding
+- 1KB.exe fits in a single 512-byte sector, packing a 1.44MB floppy to its theoretical max of 2,692 files
 - Two complete 1KB.exe launchers is still less than 1 KB
 - 1KB.exe is 397 bytes (iconless), easily fitting into a QR code
 
