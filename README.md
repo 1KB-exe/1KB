@@ -25,10 +25,10 @@ Turn your app into a self-updating 1KB.exe
 - A conventional .exe exceeds 1KB even with just one byte of code and one byte of icon data, due to 512 byte alignment and padding
 - A 1.44MB floppy can store a maximum of 2,692 files. 1KB.exe fits in its 512 sector size, allowing 2,692 seperate program launchers to fit on 1 floppy
 - Two complete 1KB.exe launchers is still less than 1 KB
-- 1KB.exe is 400 bytes (iconless), easily fitting into a QR code
+- 1KB.exe is 397 bytes (iconless), easily fitting into a QR code
 
 <div align="center">
-<img width="340" height="340" alt="image" src="https://github.com/user-attachments/assets/17a3deef-c9dc-4f69-a656-ee67bbd507d2" />
+<img width="340" height="340" alt="image" src="assets/launcher.png" />
 
 
 
