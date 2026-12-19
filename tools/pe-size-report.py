@@ -94,7 +94,7 @@ def decode_github(data):
     bits.padding();return owner+b"/"+repository+(b"#"+app if app else b"")
 
 
-def overlay_info(data):
+def overlay_info(data, guarded=False):
     if not data:
         return None
     typed = data[-1]
@@ -115,6 +115,8 @@ def overlay_info(data):
         if encoded + secret_bytes + trailer > len(data):
             continue
         start = len(data) - encoded - secret_bytes - trailer
+        if guarded and (not start or data[start-1] != 0):
+            continue
         prefix = (b"gh:", b"url:https://", b"url:http://")[kind >> 6]
         try:
             encoded_body=data[start:start + encoded]
@@ -211,12 +213,18 @@ for arg in sys.argv[1:]:
         name, virtual, va, raw, file_at = struct.unpack_from("<8sIIII", data, section_at + i * 40)[:5]
         sections.append((name.rstrip(b"\0").decode("ascii", "replace"), raw, file_at, virtual, va))
 
-    overlay = overlay_info(data)
-    config = overlay[0] if overlay else 0
-
     print(f"{path}: {len(data)} bytes (physical EOF {len(data)})")
     crinkler = count == 0 and pe == 4 and optional_bytes in (8, 120)
     icon_crinkler = crinkler and optional_bytes == 120
+    suffix = data[3:4] if data[3] == 0xc0 else data[2:4]
+    overlay = overlay_info(data + suffix if crinkler else data, guarded=crinkler)
+    config = overlay[0] if overlay else 0
+    if crinkler and overlay:
+        config -= len(suffix)
+        if not 0 <= config < len(data) or data[-config-1] != 0 or (len(suffix) == 1 and data[2]):
+            overlay, config = None, 0
+        else:
+            print(f"  configuration bytes in DOS header: {len(suffix)}")
     dll_flags = struct.unpack_from('<H', data, optional + 70)[0]
     print(f"  ASLR flag: {bool(dll_flags & 0x40)}; DEP flag: {bool(dll_flags & 0x100)}")
     if crinkler:

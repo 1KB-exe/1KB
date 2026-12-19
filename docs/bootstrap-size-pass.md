@@ -5,6 +5,51 @@ Measured on Windows 11 x64 10.0.26200.9168 (WOW64), VS 2022 tools, production
 not instruction counts. This is a measured local search, **not a global lower
 bound or a multi-Windows-version compatibility claim**.
 
+## Header and identity pass
+
+Physical EOF bytes using the same production URL and fixture:
+
+| Representation | GUI | Console | GUI icon | Console icon |
+|---|---:|---:|---:|---:|
+| Raw core | 396→396 | 415→415 | 450→440 | 469→459 |
+| Built-in | 398→397 | 417→416 | 715→704 | 734→723 |
+| URL fixture | 417→413 | 436→432 | 734→720 | 753→739 |
+
+- Rebuilt only the icon Crinkler. Its decoder runs beyond the directories:
+  remove two padding instructions and shorten the remaining zero test (−10).
+  The icon and group bytes are unchanged.
+- Store up to two codec bytes at DOS offset 2. The runtime restores them
+  before decoding and checks the zero guard. New runtimes and launchers must
+  ship together. Split the two bare 1kb/1KB Huffman leaves to also encode
+  manifest names with and without #. The fixture saves two more bytes;
+  bare names can cost one extra bit per token.
+- Rejected: wider probability/boost search (397/415), pairwise model-mask
+  refinement (396/415), inline CALL over UTF-16 URL (399/417), recovery-first
+  layout (397/420), alternate transparent grayscale samples and row-filter
+  searches (no smaller PNG). Scratch results: `ignore/deep/`.
+- All four direct cores, eight generated launches and the full bootstrap
+  integration suite passed locally, including concurrent recovery and updates.
+  The timeout below is historical; its cause was not established.
+
+## Follow-up pass
+
+Core bytes (GUI / console / GUI icon / console icon): 398 / 420 / 452 / 474 →
+396 / 415 / 450 / 469. Register, retry-field, buffer-capacity and exit-stack
+sweeps favored a shared path buffer. Console capacity of 131072 WCHARs saves
+one byte over 32767 with SUB; this is virtual storage, not a new path limit.
+The icon carrier dropped from 271 to 263 with byte-identical icon and group.
+
+Complete files from `tools/measure-bootstrap-launchers.py`:
+
+| Identity | GUI | Console | GUI icon | Console icon |
+|---|---:|---:|---:|---:|
+| Built-in | 400→398 | 422→417 | 725→715 | 747→734 |
+| URL fixture | 419→417 | 441→436 | 744→734 | 766→753 |
+
+Direct-core matrix and eight generated capture launches passed. The remaining
+sections record the **previous** pass; “production” there means its baseline
+for this follow-up.
+
 ## Candidates
 
 Columns: GUI / console / GUI icon-capable / console icon-capable. Icons and

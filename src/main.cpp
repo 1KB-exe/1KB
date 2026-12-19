@@ -20,8 +20,8 @@
 #include "payload-crypto.h"
 #include "runtime-support.h"
 #include "update-storage.h"
-#ifndef ONEKB_RUNTIME_ONLY
 #include "icon-crinkler-packer.h"
+#ifndef ONEKB_RUNTIME_ONLY
 #include "icon-png-optimizer.h"
 #include "deployment-manager.h"
 #endif
@@ -125,13 +125,33 @@ static unsigned long long Fnv1a64(const void* data,size_t size){auto p=(const un
 static std::wstring Hex64(unsigned long long value){wchar_t text[17]{};swprintf_s(text,L"%016llx",value);return text;}
 static bool ParseAppId(const std::wstring& input,AppIdentity& identity);
 static bool ValidateCanonicalOverlayIdentity(const std::wstring& supplied,std::wstring& normalized){AppIdentity identity;if(!ParseAppId(supplied,identity))return false;normalized=identity.appId;return true;}
-static bool ParseOverlayBytes(const std::vector<uint8_t>& bytes,EmbeddedConfig& c){
+static bool DecodeLauncherTail(const uint8_t* bytes,size_t size,bool tiny,EmbeddedConfig& c){
     c=EmbeddedConfig{};OverlayIdentity::Decoded publicIdentity,privateIdentity;
-    bool isPublic=OverlayIdentity::DecodeOverlayIdentity(bytes.data(),bytes.size(),0,Limits::MaxAppIdBytes,ValidateCanonicalOverlayIdentity,publicIdentity);
-    bool isPrivate=OverlayIdentity::DecodeOverlayIdentity(bytes.data(),bytes.size(),PayloadSecretBytes,Limits::MaxAppIdBytes,ValidateCanonicalOverlayIdentity,privateIdentity);
+    bool isPublic=OverlayIdentity::DecodeOverlayIdentity(bytes,size,0,Limits::MaxAppIdBytes,ValidateCanonicalOverlayIdentity,publicIdentity);
+    bool isPrivate=OverlayIdentity::DecodeOverlayIdentity(bytes,size,PayloadSecretBytes,Limits::MaxAppIdBytes,ValidateCanonicalOverlayIdentity,privateIdentity);
+    if(tiny){
+        // The byte immediately before the reconstructed identity is the decoder guard.
+        isPublic=isPublic&&publicIdentity.encodedBodyOffset&&bytes[publicIdentity.encodedBodyOffset-1]==0;
+        isPrivate=isPrivate&&privateIdentity.encodedBodyOffset&&bytes[privateIdentity.encodedBodyOffset-1]==0;
+    }
     if(isPublic==isPrivate)return false;
     const auto& decoded=isPrivate?privateIdentity:publicIdentity;c.appId=decoded.identity;
-    if(isPrivate){memcpy(c.secret,bytes.data()+decoded.secretOffset,PayloadSecretBytes);c.encryption=PayloadEncryption::Launcher;}return true;
+    if(isPrivate){memcpy(c.secret,bytes+decoded.secretOffset,PayloadSecretBytes);c.encryption=PayloadEncryption::Launcher;}return true;
+}
+static bool ParseOverlayBytes(const std::vector<uint8_t>& bytes,EmbeddedConfig& c){
+    // Only tiny launchers have the PE signature at offset four. DOS bytes
+    // 2..3 carry the final two codec bytes (just byte 3 for the built-in).
+    if(bytes.size()<64||memcmp(bytes.data()+4,"PE\0\0",4))
+        return DecodeLauncherTail(bytes.data(),bytes.size(),false,c);
+    const bool builtin=bytes[3]==OverlayIdentity::BuiltInOneKB;
+    if(builtin&&bytes[2]!=0)return false;
+    uint8_t tail[1+OverlayIdentity::MaxEncodedBodyBytes+PayloadSecretBytes+2];
+    size_t stored=builtin?1:2, count=std::min(bytes.size(),sizeof(tail)-stored);
+    memcpy(tail,bytes.data()+bytes.size()-count,count);
+    memcpy(tail+count,bytes.data()+4-stored,stored);
+    bool ok=DecodeLauncherTail(tail,count+stored,true,c);
+    SecureZeroMemory(tail,sizeof(tail));
+    return ok;
 }
 static bool ReadEmbeddedFile(const std::wstring& path,EmbeddedConfig& c){HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return false;LARGE_INTEGER z{};bool ok=GetFileSizeEx(h,&z)&&z.QuadPart>0&&(unsigned long long)z.QuadPart<=Limits::MaxLauncherSize&&z.QuadPart<=MAXDWORD;std::vector<uint8_t>b(ok?(size_t)z.QuadPart:0);DWORD got=0;if(ok)ok=ReadFile(h,b.data(),(DWORD)b.size(),&got,nullptr)&&got==b.size();CloseHandle(h);if(ok)ok=ParseOverlayBytes(b,c);if(!b.empty())SecureZeroMemory(b.data(),b.size());return ok;}
 static bool GithubPart(const std::wstring& value){if(value.empty()||value.size()>100||value==L"."||value==L"..")return false;for(wchar_t c:value)if(!((c>=L'a'&&c<=L'z')||(c>=L'A'&&c<=L'Z')||(c>=L'0'&&c<=L'9')||c==L'-'||c==L'_'||c==L'.'))return false;return true;}
@@ -536,9 +556,9 @@ static bool CopyConventionalIcon(HMODULE source,HANDLE update,bool& copied){
 static bool WriteEmbeddedBinary(WORD id,const std::wstring& destination){HMODULE self=GetModuleHandleW(nullptr);HRSRC resource=FindResourceW(self,MAKEINTRESOURCEW(id),RT_RCDATA);if(!resource)return false;DWORD size=SizeofResource(self,resource);HGLOBAL loaded=LoadResource(self,resource);const void* bytes=loaded?LockResource(loaded):nullptr;if(!bytes)return false;HANDLE file=CreateFileW(destination.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)return false;DWORD written=0;bool ok=WriteFile(file,bytes,size,&written,nullptr)&&written==size;CloseHandle(file);if(!ok)DeleteFileW(destination.c_str());return ok;}
 static bool ReadResourceBytes(WORD id,std::vector<uint8_t>& out){HMODULE self=GetModuleHandleW(nullptr);HRSRC resource=FindResourceW(self,MAKEINTRESOURCEW(id),RT_RCDATA);DWORD size=resource?SizeofResource(self,resource):0;HGLOBAL loaded=resource?LoadResource(self,resource):nullptr;const void* bytes=loaded?LockResource(loaded):nullptr;if(!bytes||!size)return false;out.assign((const uint8_t*)bytes,(const uint8_t*)bytes+size);return true;}
 static size_t LauncherIconBudget(const EmbeddedConfig& config,bool console){
-    // Icon-capable packed image = core + 100-byte single-image carrier overhead
+    // Icon-capable packed image = core + single-image carrier overhead
     // + RT_ICON bytes + decoder safety byte + the identity overlay.
-    std::vector<uint8_t> core,overlay;bool privateLauncher=config.encryption==PayloadEncryption::Launcher;if(!ReadResourceBytes(console?ConsoleIconCrinklerResourceId:GuiIconCrinklerResourceId,core)||!OverlayIdentity::EncodeOverlayIdentity(config.appId,privateLauncher?config.secret:nullptr,privateLauncher?PayloadSecretBytes:0,ValidateCanonicalOverlayIdentity,overlay))return 0;constexpr size_t Limit=1024,FixedIconCarrier=100,SafetyByte=1;size_t fixed=core.size()+FixedIconCarrier+SafetyByte+overlay.size();if(!overlay.empty())SecureZeroMemory(overlay.data(),overlay.size());return fixed<Limit?Limit-fixed:0;
+    std::vector<uint8_t> core,overlay;bool privateLauncher=config.encryption==PayloadEncryption::Launcher;if(!ReadResourceBytes(console?ConsoleIconCrinklerResourceId:GuiIconCrinklerResourceId,core)||!OverlayIdentity::EncodeOverlayIdentity(config.appId,privateLauncher?config.secret:nullptr,privateLauncher?PayloadSecretBytes:0,ValidateCanonicalOverlayIdentity,overlay))return 0;constexpr size_t Limit=1024,SafetyByte=1;size_t fixed=core.size()+TinyIconCarrierBytes+SafetyByte+overlay.size()-std::min<size_t>(2,overlay.size());if(!overlay.empty())SecureZeroMemory(overlay.data(),overlay.size());return fixed<Limit?Limit-fixed:0;
 }
 static bool ValidateCrinklerCandidate(const std::vector<uint8_t>& bytes,WORD subsystem){
     // Crinkler deliberately overlaps its PE header and decompressor. Check every
@@ -579,14 +599,40 @@ static bool PackCrinklerRepresentation(const std::wstring& target,WORD subsystem
 #else
 static bool PackCrinklerRepresentation(const std::wstring& target,WORD subsystem,WORD stockCoreId){(void)target;(void)subsystem;(void)stockCoreId;return false;}
 #endif
-static bool AppendOverlay(const std::wstring& path,const EmbeddedConfig& config){bool privateLauncher=config.encryption==PayloadEncryption::Launcher;std::vector<uint8_t> overlay;if(!OverlayIdentity::EncodeOverlayIdentity(config.appId,privateLauncher?config.secret:nullptr,privateLauncher?PayloadSecretBytes:0,ValidateCanonicalOverlayIdentity,overlay)){SetLastError(ERROR_INVALID_DATA);return false;}HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(file==INVALID_HANDLE_VALUE)return false;LARGE_INTEGER end{};bool ok=SetFilePointerEx(file,end,nullptr,FILE_END)!=FALSE;DWORD wrote=0;if(ok)ok=WriteFile(file,overlay.data(),(DWORD)overlay.size(),&wrote,nullptr)&&wrote==overlay.size();ok=ok&&FlushFileBuffers(file);DWORD error=ok?ERROR_SUCCESS:GetLastError();CloseHandle(file);if(!overlay.empty())SecureZeroMemory(overlay.data(),overlay.size());SetLastError(error);return ok;}
-static bool ReplaceLauncherFile(const std::wstring& temporary,const std::wstring& output){for(unsigned attempt=0;;++attempt){if(MoveFileExW(temporary.c_str(),output.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;DWORD error=GetLastError();if(attempt==39&&(error==ERROR_ACCESS_DENIED||error==ERROR_SHARING_VIOLATION||error==ERROR_LOCK_VIOLATION)){SetLastError(error);return false;}if(error!=ERROR_ACCESS_DENIED&&error!=ERROR_SHARING_VIOLATION&&error!=ERROR_LOCK_VIOLATION)return false;Sleep(50);}}
+static bool AppendOverlay(const std::wstring& path,const EmbeddedConfig& config,bool tiny){
+    bool privateLauncher=config.encryption==PayloadEncryption::Launcher;
+    std::vector<uint8_t> overlay;
+    if(!OverlayIdentity::EncodeOverlayIdentity(config.appId,privateLauncher?config.secret:nullptr,privateLauncher?PayloadSecretBytes:0,ValidateCanonicalOverlayIdentity,overlay)){
+        SetLastError(ERROR_INVALID_DATA);return false;
+    }
+    HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    bool ok=file!=INVALID_HANDLE_VALUE;
+    DWORD wrote=0,remaining=(DWORD)overlay.size();
+    LARGE_INTEGER offset{};
+    if(ok&&tiny){
+        // Reuse Crinkler's two DOS version bytes. The zero guard stays on disk.
+        uint8_t suffix[2]{};
+        DWORD stored=std::min<DWORD>(2,remaining);
+        remaining-=stored;
+        memcpy(suffix+2-stored,overlay.data()+remaining,stored);
+        offset.QuadPart=2;
+        ok=SetFilePointerEx(file,offset,nullptr,FILE_BEGIN)&&WriteFile(file,suffix,2,&wrote,nullptr)&&wrote==2;
+        SecureZeroMemory(suffix,sizeof(suffix));
+    }
+    offset.QuadPart=0;
+    if(ok&&remaining)ok=SetFilePointerEx(file,offset,nullptr,FILE_END)&&WriteFile(file,overlay.data(),remaining,&wrote,nullptr)&&wrote==remaining;
+    ok=ok&&FlushFileBuffers(file);
+    DWORD error=ok?ERROR_SUCCESS:GetLastError();
+    if(file!=INVALID_HANDLE_VALUE)CloseHandle(file);
+    SecureZeroMemory(overlay.data(),overlay.size());
+    SetLastError(error);return ok;
+}static bool ReplaceLauncherFile(const std::wstring& temporary,const std::wstring& output){for(unsigned attempt=0;;++attempt){if(MoveFileExW(temporary.c_str(),output.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;DWORD error=GetLastError();if(attempt==39&&(error==ERROR_ACCESS_DENIED||error==ERROR_SHARING_VIOLATION||error==ERROR_LOCK_VIOLATION)){SetLastError(error);return false;}if(error!=ERROR_ACCESS_DENIED&&error!=ERROR_SHARING_VIOLATION&&error!=ERROR_LOCK_VIOLATION)return false;Sleep(50);}}
 static bool GenerateTinyLauncher(const std::wstring& source,const std::wstring& output,const EmbeddedConfig& config,bool console,IconMode iconMode,std::wstring& failure){
     std::wstring temporary=output+L".tmp."+std::to_wstring(GetCurrentProcessId())+L".exe";DeleteFileW(temporary.c_str());failure=L"write the temporary launcher";SetLastError(ERROR_SUCCESS);
     if(!WriteEmbeddedBinary(console?ConsoleRuntimeTemplateResourceId:GuiRuntimeTemplateResourceId,temporary)){DWORD error=GetLastError();DeleteFileW(temporary.c_str());SetLastError(error?error:ERROR_WRITE_FAULT);return false;}
     bool ok=true,includedIcon=false;DWORD error=ERROR_SUCCESS;
     if(iconMode!=IconMode::None){failure=L"copy the application icon";HMODULE app=LoadLibraryExW(source.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE);HANDLE update=BeginUpdateResourceW(temporary.c_str(),FALSE);bool copied=false;if(!update)ok=false;else{if(app)ok=CopySmallIcon(app,update,LauncherIconBudget(config,console),copied);if(!EndUpdateResourceW(update,!ok||!copied)&&ok)ok=false;}includedIcon=ok&&copied;if(app)FreeLibrary(app);if(!ok)error=GetLastError();}
-    if(ok){failure=L"finalize the launcher";ok=PackCrinklerRepresentation(temporary,console?IMAGE_SUBSYSTEM_WINDOWS_CUI:IMAGE_SUBSYSTEM_WINDOWS_GUI,console?ConsoleCrinklerResourceId:GuiCrinklerResourceId)&&AppendOverlay(temporary,config);if(ok){WIN32_FILE_ATTRIBUTE_DATA attributes{};bool withinLimit=!includedIcon||(GetFileAttributesExW(temporary.c_str(),GetFileExInfoStandard,&attributes)&&!attributes.nFileSizeHigh&&attributes.nFileSizeLow<=1024);EmbeddedConfig verified;WORD verifiedSubsystem=0;ok=withinLimit&&ReadLauncherOnce(temporary,verified,verifiedSubsystem)&&verified.appId==config.appId&&verified.encryption==config.encryption&&(!memcmp(verified.secret,config.secret,PayloadSecretBytes))&&verifiedSubsystem==(console?IMAGE_SUBSYSTEM_WINDOWS_CUI:IMAGE_SUBSYSTEM_WINDOWS_GUI);SecureZeroMemory(verified.secret,PayloadSecretBytes);if(!ok)SetLastError(ERROR_BAD_EXE_FORMAT);}if(!ok)error=GetLastError();}
+    if(ok){failure=L"finalize the launcher";ok=PackCrinklerRepresentation(temporary,console?IMAGE_SUBSYSTEM_WINDOWS_CUI:IMAGE_SUBSYSTEM_WINDOWS_GUI,console?ConsoleCrinklerResourceId:GuiCrinklerResourceId)&&AppendOverlay(temporary,config,true);if(ok){WIN32_FILE_ATTRIBUTE_DATA attributes{};bool withinLimit=!includedIcon||(GetFileAttributesExW(temporary.c_str(),GetFileExInfoStandard,&attributes)&&!attributes.nFileSizeHigh&&attributes.nFileSizeLow<=1024);EmbeddedConfig verified;WORD verifiedSubsystem=0;ok=withinLimit&&ReadLauncherOnce(temporary,verified,verifiedSubsystem)&&verified.appId==config.appId&&verified.encryption==config.encryption&&(!memcmp(verified.secret,config.secret,PayloadSecretBytes))&&verifiedSubsystem==(console?IMAGE_SUBSYSTEM_WINDOWS_CUI:IMAGE_SUBSYSTEM_WINDOWS_GUI);SecureZeroMemory(verified.secret,PayloadSecretBytes);if(!ok)SetLastError(ERROR_BAD_EXE_FORMAT);}if(!ok)error=GetLastError();}
     if(ok){failure=L"replace the output file";if(!ReplaceLauncherFile(temporary,output)){ok=false;error=GetLastError();}}
     if(!ok)DeleteFileW(temporary.c_str());SetLastError(error);return ok;
 }
@@ -594,7 +640,7 @@ static bool GenerateConventionalLauncher(const std::wstring& source,const std::w
     std::wstring temporary=output+L".tmp."+std::to_wstring(GetCurrentProcessId())+L".exe";DeleteFileW(temporary.c_str());failure=L"write the conventional launcher";
     bool ok=WriteEmbeddedBinary(console?ConsoleConventionalResourceId:GuiConventionalResourceId,temporary);DWORD error=ok?ERROR_SUCCESS:GetLastError();
     if(ok){failure=L"set the conventional launcher icon";HMODULE app=iconMode==IconMode::Conventional?LoadLibraryExW(source.c_str(),nullptr,LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE):nullptr;HANDLE update=BeginUpdateResourceW(temporary.c_str(),FALSE);bool copied=false;if(!update)ok=false;else{if(iconMode==IconMode::None){ok=UpdateResourceW(update,RT_GROUP_ICON,MAKEINTRESOURCEW(1),MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US),nullptr,0)&&UpdateResourceW(update,RT_ICON,MAKEINTRESOURCEW(1),MAKELANGID(LANG_ENGLISH,SUBLANG_ENGLISH_US),nullptr,0);}else if(app)ok=CopyConventionalIcon(app,update,copied);if(!EndUpdateResourceW(update,!ok))ok=false;}if(app)FreeLibrary(app);if(!ok)error=GetLastError();}
-    if(ok){failure=L"finalize the conventional launcher";ok=AppendOverlay(temporary,config);EmbeddedConfig verified;WORD subsystem=0;if(ok)ok=ReadLauncherOnce(temporary,verified,subsystem)&&verified.appId==config.appId&&verified.encryption==config.encryption&&!memcmp(verified.secret,config.secret,PayloadSecretBytes)&&subsystem==(console?IMAGE_SUBSYSTEM_WINDOWS_CUI:IMAGE_SUBSYSTEM_WINDOWS_GUI);SecureZeroMemory(verified.secret,PayloadSecretBytes);if(!ok){error=GetLastError();if(!error)error=ERROR_BAD_EXE_FORMAT;}}
+    if(ok){failure=L"finalize the conventional launcher";ok=AppendOverlay(temporary,config,false);EmbeddedConfig verified;WORD subsystem=0;if(ok)ok=ReadLauncherOnce(temporary,verified,subsystem)&&verified.appId==config.appId&&verified.encryption==config.encryption&&!memcmp(verified.secret,config.secret,PayloadSecretBytes)&&subsystem==(console?IMAGE_SUBSYSTEM_WINDOWS_CUI:IMAGE_SUBSYSTEM_WINDOWS_GUI);SecureZeroMemory(verified.secret,PayloadSecretBytes);if(!ok){error=GetLastError();if(!error)error=ERROR_BAD_EXE_FORMAT;}}
     if(ok){failure=L"replace the output file";ok=ReplaceLauncherFile(temporary,output);if(!ok)error=GetLastError();}if(!ok)DeleteFileW(temporary.c_str());SetLastError(error);return ok;
 }
 bool NormalizeLauncherAppId(const std::wstring& input,std::wstring& appId,bool& github,std::wstring& repository,std::wstring& appKey){AppIdentity identity;if(!ParseAppId(input,identity))return false;appId=identity.appId;github=identity.provider==AppProvider::Github;repository=github?identity.owner+L"/"+identity.repository:L"";appKey=github?identity.appKey:L"";return true;}

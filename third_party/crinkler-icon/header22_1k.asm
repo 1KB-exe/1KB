@@ -161,50 +161,21 @@ DepackInit:
 _DepackEntry:
 	push	byte 8														;2
 
-; 8 bytes:
-; Loader flags
-; Number of RVAs and Sizes
-	pop		ecx					; 59									;1
+	pop		ecx
 _DontInc:
-	push 	byte 0				; 6A ??									;2
+	; Beyond the PE directories: no zero immediates or alignment needed.
+	push	byte 0
 BaseProbPtrP0:
-	cmp		eax, strict dword 0											;5
-
-; Data directories
-
-; 12 bytes:
-; Export Table RVA
-; Export Table Size
-; Import Table RVA (must point to valid, zeroed memory)
-	push	byte 0				; 6A ??									;2
+	push	byte 0
 BaseProbPtrP1:
-	mov		edx, _ModelMask		; BA ?? ?? ?? ??						;5
-	mov		bl, 31														;2
+	mov		edx, _ModelMask
+	mov		bl, 31
 model_loop:
-	pusha																;1
-	add		al, 0				; 04 00									;2
-
-; 8 bytes:
-; Import Table Size
-; Resource Table RVA
-	xor		eax, eax			; eax = 0								;2
-	cdq 						; edx = 0								;1
-	
-	mov		esi, dword [esp+10*4]; esi = UnpackedData					;4
-	dec		esi															;1
-	; esi = start
-	; edi = current ptr
-
-; 36 bytes:
-; Resource Table Size
-; Exception Table RVA
-; Exception Table Size
-; Certificate Table RVA
-; Certificate Table Size
-; Base Relocation Table RVA
-; Base Relocation Table Size
-; Debug RVA
-; Debug Size (must be 0)
+	pusha
+	xor		eax, eax
+	cdq
+	mov		esi, dword [esp+10*4] ; UnpackedData
+	dec		esi
 _context_loop:
 	jmp		near _match_lala											;2
 
@@ -234,8 +205,7 @@ BoostFactorPtrP:
 	mov		esi, esp													;2
 .add_loop:
 	add		dword [esi+9*4], edx										;3
-	cmp		eax, strict dword 0											;5
-
+	test	eax, eax
 	jz		.loop
 	add		dword [esi+8*4], eax
 	test	edx, edx

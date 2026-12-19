@@ -188,6 +188,25 @@ def check_github_identity_casing(builder, application, root):
         launcher = record.parent / f"{application.stem}.exe"
         launchers.append(launcher.read_bytes())
     assert launchers[0] == launchers[1] == launchers[2]
+    assert launchers[0][:8] == b"MZ\x00\xc0PE\0\0" and launchers[0][-1] == 0
+
+    # The builder reads the completed file back and checks all eight secret
+    # bytes. For short private identities the last one is in the DOS header.
+    local = root / "github-private"
+    local.mkdir()
+    env.update(LOCALAPPDATA=str(local), TMP=str(local))
+    result = subprocess.run(
+        [str(builder), str(application)], env=env, input="gh:sample/private\n7\nyes\n8\n\nq\n",
+        capture_output=True, text=True, errors="replace", timeout=60,
+    )
+    launcher = local / "1kb" / "sample" / "private" / f"{application.stem}.exe"
+    assert result.returncode == 0 and launcher.exists(), (result.stdout, result.stderr)
+    private = launcher.read_bytes()
+    body = private[3]
+    assert 0 < body < 63
+    # One guard + encoded body + eight secret bytes + trailer, less two in DOS.
+    assert len(private) == len(launchers[0]) + body + 7
+    assert private[-body-8] == 0
 
 
 def build_conventional_launcher(builder, application, runtime, local, app_id, server):

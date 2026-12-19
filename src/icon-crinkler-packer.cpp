@@ -87,14 +87,15 @@ bool PackCrinklerIconPe(const std::vector<uint8_t>& source,const std::vector<uin
     // size 0x20000 encodes zero named and two integer root entries. Windows'
     // resource walkers use the tree's offsets and leaf sizes, not that bound.
     constexpr uint32_t Split=148,ResourceRoot=132,RootPrefixBytes=16;
-    constexpr uint32_t IconEntryAt=80,IconAt=88,ImageBase=0x400000;
-    constexpr uint32_t PackedPointer=15,NoMatchJump=101,AritJump=109,MatchBack=193,DecodeBack=255;
+    constexpr uint32_t GroupEntryAt=56,GroupAt=62,IconEntryAt=100,IconAt=108,ImageBase=0x400000;
+    static_assert(IconAt-RootPrefixBytes==TinyIconCarrierBytes);
+    constexpr uint32_t PackedPointer=15,NoMatchJump=101,AritJump=109,MatchBack=186,DecodeBack=245;
 
     packed.clear();Parsed parsed;
     if(!Parse(source,parsed,error))return false;
     auto u16=[&](uint32_t at){uint16_t value=0;if(Range(at,2,core.size()))memcpy(&value,core.data()+at,2);return value;};
     auto u32=[&](uint32_t at){uint32_t value=0;if(Range(at,4,core.size()))memcpy(&value,core.data()+at,4);return value;};
-    if(core.size()<281||u16(0)!=IMAGE_DOS_SIGNATURE||u32(0x3c)!=4||u32(4)!=IMAGE_NT_SIGNATURE||u16(8)!=IMAGE_FILE_MACHINE_I386||u16(10)||u16(24)!=120||u32(44)!=Split||u32(88)!=48||u32(120)!=3||u32(140)||u32(144)||core[12]!=0x0f||core[13]!=0xa3||core[14]!=0x2d||core[100]!=0xe9||core[108]!=0xe9||core[192]!=0xe9||core[254]!=0xe9){Fail(error,L"invalid resource-capable Crinkler core");return false;}
+    if(core.size()<271||u16(0)!=IMAGE_DOS_SIGNATURE||u32(0x3c)!=4||u32(4)!=IMAGE_NT_SIGNATURE||u16(8)!=IMAGE_FILE_MACHINE_I386||u16(10)||u16(24)!=120||u32(44)!=Split||u32(88)!=48||u32(120)!=3||u32(140)||u32(144)||core[12]!=0x0f||core[13]!=0xa3||core[14]!=0x2d||core[100]!=0xe9||core[108]!=0xe9||core[MatchBack-1]!=0xe9||core[DecodeBack-1]!=0xe9){Fail(error,L"invalid resource-capable Crinkler core");return false;}
     uint32_t oldPacked=u32(PackedPointer);
     if(oldPacked<ImageBase+256||oldPacked-ImageBase>=core.size()){Fail(error,L"invalid Crinkler packed-data pointer");return false;}
 
@@ -106,23 +107,25 @@ bool PackCrinklerIconPe(const std::vector<uint8_t>& source,const std::vector<uin
     uint16_t iconId=0;memcpy(&iconId,group.bytes.data()+18,2);
     if(!iconId||!ReadResourceLeaf(original,parsed.resource->VirtualAddress,3,iconId,false,icon)||icon.bytes.empty()){Fail(error,L"source group icon has no image");return false;}
 
-    uint32_t groupEntryAt=IconAt+(uint32_t)icon.bytes.size(),groupAt=groupEntryAt+8;
-    uint32_t logicalBytes=groupAt+(uint32_t)group.bytes.size(),carrierBytes=logicalBytes-RootPrefixBytes;
-    if(logicalBytes>16*1024*1024||core.size()>UINT32_MAX-carrierBytes||Split+carrierBytes>u32(84)){Fail(error,L"icon carrier does not fit in the Crinkler image");return false;}
+    uint32_t logicalBytes=IconAt+(uint32_t)icon.bytes.size(),carrierBytes=logicalBytes-RootPrefixBytes;
+    if(icon.bytes.size()>UINT16_MAX||core.size()>UINT32_MAX-carrierBytes||Split+carrierBytes>u32(84)){Fail(error,L"icon carrier does not fit in the Crinkler image");return false;}
     std::vector<uint8_t> logical(logicalBytes,0);
     Put16(logical,14,2);Put32(logical,16,3);Put32(logical,20,0x80000000u|20);Put32(logical,24,14);Put32(logical,28,0x80000000u|32);
-    // Every child directory's ignored 12-byte prefix overlaps preceding
-    // counts/entries. Each data entry's ignored code-page/reserved half is the
-    // first eight bytes of its resource data.
-    Put16(logical,34,1);Put32(logical,36,1);Put32(logical,40,0x80000000u|44);
-    Put16(logical,46,1);Put32(logical,48,1);Put32(logical,52,0x80000000u|56);
-    Put16(logical,58,1);Put32(logical,60,icon.language);Put32(logical,64,IconEntryAt);
-    Put16(logical,70,1);Put32(logical,72,group.language);Put32(logical,76,groupEntryAt);
+    // Child directories ignore their first 12 bytes. Data entries ignore
+    // CodePage/Reserved. Keep the image itself DWORD aligned.
+    Put16(logical,34,1);Put32(logical,36,1);Put32(logical,40,0x80000000u|66);
+    Put16(logical,46,1);Put32(logical,48,1);Put32(logical,52,0x80000000u|76);
+    // The group's reserved WORD shares the high half of its size (20).
+    // Its last four bytes (image size high WORD, ID) are also the first
+    // language directory's counts (0 named, 1 ID).
+    Put32(logical,GroupEntryAt,ResourceRoot+GroupAt);Put32(logical,GroupEntryAt+4,20);
+    memcpy(logical.data()+GroupAt,group.bytes.data(),group.bytes.size());
+    Put32(logical,GroupAt+14,(uint32_t)icon.bytes.size());Put16(logical,GroupAt+18,1);
+    // The high half of the icon entry offset supplies the next zero count.
+    Put32(logical,82,icon.language);Put32(logical,86,IconEntryAt);
+    Put16(logical,90,1);Put32(logical,92,group.language);Put32(logical,96,GroupEntryAt);
     Put32(logical,IconEntryAt,ResourceRoot+IconAt);Put32(logical,IconEntryAt+4,(uint32_t)icon.bytes.size());
-    Put32(logical,groupEntryAt,ResourceRoot+groupAt);Put32(logical,groupEntryAt+4,(uint32_t)group.bytes.size());
     memcpy(logical.data()+IconAt,icon.bytes.data(),icon.bytes.size());
-    memcpy(logical.data()+groupAt,group.bytes.data(),group.bytes.size());
-    Put32(logical,groupAt+14,(uint32_t)icon.bytes.size());Put16(logical,groupAt+18,1);
 
     packed.reserve(core.size()+carrierBytes);
     packed.insert(packed.end(),core.begin(),core.begin()+Split);

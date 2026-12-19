@@ -19,13 +19,15 @@ includelib kernel32.lib
 includelib urlmon.lib
 
 INFINITE equ -1
+; Choose the BSS capacity for packed size, not a larger Windows path limit.
+ifdef ONEKB_CONSOLE_BOOTSTRAP
+MAX_TEMP_PATH_CHARS equ 131072
+else
 MAX_TEMP_PATH_CHARS equ 32767
+endif
 ; PROCESS_INFORMATION and STARTUPINFOW deliberately alias. The latter remains
 ; zero initialized: current Windows accepts cb=0, saving its initialization.
 SCRATCH_BYTES equ 68
-ifdef ONEKB_CONSOLE_BOOTSTRAP
-ROOT_CHARS equ MAX_TEMP_PATH_CHARS*2+1+SCRATCH_BYTES/2
-endif
 
 ; Separate data hunks let Crinkler choose their compressed ordering.
 URLDATA SEGMENT BYTE PUBLIC 'DATA'
@@ -34,43 +36,25 @@ aUrl dw ONEKB_RUNTIME_URL_WIDE,0
 URLDATA ENDS
 
 BOOTBSS SEGMENT DWORD PUBLIC 'BSS'
-; /OVERRIDEALIGNMENTS recognizes these suffixes. Per-variant virtual-only
-; offsets improve address compression without increasing the file size.
-; Selected by a size sweep before adding explicit process termination.
-ifdef ONEKB_CONSOLE_BOOTSTRAP
-rootPath_align9_256 dw ROOT_CHARS dup(?)
-else
-rootPath_align9_272 dw MAX_TEMP_PATH_CHARS+1 dup(?)
+; /OVERRIDEALIGNMENTS sets a virtual offset chosen for address compression.
+; Recovery reuses the path buffer; neither path can reach processScratch.
+rootPath_align9_256 dw MAX_TEMP_PATH_CHARS+1 dup(?)
 processScratch dw SCRATCH_BYTES/2 dup(?)
-endif
 BOOTBSS ENDS
 
 .code
 BootstrapEntry PROC
-ifdef ONEKB_CONSOLE_BOOTSTRAP
-    mov esi,offset rootPath_align9_256
-else
-    mov esi,offset rootPath_align9_272
-endif
-    ; ESI as the path base avoids EBP's extra zero displacement in the LEA.
+    mov edi,offset rootPath_align9_256
     xchg eax,ebp                   ; preserve a one-byte source of zero
-    push esi
+    push edi
     push MAX_TEMP_PATH_CHARS
     call dword ptr [_imp__GetTempPathW@8]
-ifdef ONEKB_CONSOLE_BOOTSTRAP
-    lea edi,[esi+eax*2]
-    mov al,'r'
-    stosb
-    inc edi                        ; skip the zero high byte into scratch
-else
-    ; The high byte and following terminator are already zero in BSS.
-    mov byte ptr [esi+eax*2],'r'
-    mov edi,offset processScratch
-endif
+    mov byte ptr [edi+eax*2],'r'   ; high byte and terminator are zero in BSS
+    mov esi,offset processScratch
 
 tryStart:
-    push edi                       ; PROCESS_INFORMATION
-    push edi                       ; zeroed STARTUPINFOW, aliased intentionally
+    push esi                       ; PROCESS_INFORMATION
+    push esi                       ; zeroed STARTUPINFOW, aliased intentionally
     push ebp
     push ebp
     push ebp
@@ -82,31 +66,19 @@ endif
     push ebp
     push ebp
     push dword ptr [ebx+44h]       ; ProcessParameters.CommandLine.Buffer
-    push esi
+    push edi
     call dword ptr [_imp__CreateProcessW@40]
     test eax,eax
     jnz launched
 
-ifdef ONEKB_CONSOLE_BOOTSTRAP
-    ; The canonical path is below scratch; the cache path is above it.
-    cmp esi,edi
-    ja failed
-else
-    ; dwX is ignored without STARTF_USEPOSITION and is outside the aliased
-    ; PROCESS_INFORMATION. 00 -> FF (even parity) -> FE (odd parity).
-    ; SUB compresses better than the one-byte-shorter DEC here.
-    sub byte ptr [edi+16],1
+    ; dwXSize is ignored without STARTF_USESIZE and outside PROCESS_INFORMATION.
+    ; 00 -> FF (even parity) -> FE (odd parity).
+    dec byte ptr [esi+24]
     jpo failed
-endif
-    ; URLMon owns synchronization for its completed cache file. The recovery
-    ; runtime atomically promotes its unique cache path to the canonical path.
-ifdef ONEKB_CONSOLE_BOOTSTRAP
-    lea esi,[edi+SCRATCH_BYTES]
-endif
     push ebp
     push ebp
     push MAX_TEMP_PATH_CHARS
-    push esi
+    push edi
     push offset aUrl
     push ebp
     call dword ptr [_imp__URLDownloadToCacheFileW@24]
@@ -118,22 +90,21 @@ failed:
 endif
 launched:
 ifdef ONEKB_CONSOLE_BOOTSTRAP
+    push eax                       ; nonzero fallback if exit query fails
     push INFINITE
-    push dword ptr [edi]
+    push dword ptr [esi]
     call dword ptr [_imp__WaitForSingleObject@8]
-    push edi
-    push dword ptr [edi]
+    push esp                       ; write directly into ExitProcess argument
+    push dword ptr [esi]
     call dword ptr [_imp__GetExitCodeProcess@8]
-    mov eax,dword ptr [edi]
     jmp exitProcess
 failed:
     inc eax                        ; both failed CreateProcess calls return zero
+    push eax
 endif
 exitProcess:
     ; RET only exits this thread; URLMon/WinINet threads can keep us alive.
-ifdef ONEKB_CONSOLE_BOOTSTRAP
-    push eax
-else
+ifndef ONEKB_CONSOLE_BOOTSTRAP
     push ebp
 endif
     call dword ptr [_imp__ExitProcess@4]

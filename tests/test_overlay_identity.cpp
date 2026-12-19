@@ -69,6 +69,10 @@ int wmain(){
     size_t lowerTokenSize=wire.size();
     CHECK(Encode(L"url:https://x/1KB.ini",wire)&&Decode(wire,decoded)&&decoded==L"url:https://x/1KB.ini");
     CHECK(wire.size()==lowerTokenSize);
+    for(const wchar_t* manifest:{L"url:https://example.com/1KB.ini#capture-runtime",L"url:https://example.com/1kb.ini#capture-runtime"}){
+        CHECK(Encode(manifest,wire)&&wire.size()<=18);
+        CHECK(DecodeComplete(wire,decoded)&&decoded==manifest);
+    }
     CHECK(Encode(L"url:https://farzher.com/desktop-honey/latest#desktop-honey",wire));
     CHECK(Decode(wire,decoded)&&decoded==L"url:https://farzher.com/desktop-honey/latest#desktop-honey");
     CHECK(Encode(L"url:https://example.com/update/update/update/config.ini",wire));

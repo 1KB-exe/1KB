@@ -4,9 +4,9 @@ The builder selects one icon image under the final 1024-byte launcher limit. Its
 
 ```text
 1024 - selected resource-capable Crinkler core
-     - 100-byte single-image resource carrier
+     - 92-byte single-image resource carrier
      - 1 decoder-safety byte
-     - encoded identity/encryption overlay
+     - encoded identity/encryption bytes not stored in DOS bytes 2..3
 ```
 
 The finished launcher is checked again after packing and overlay append. The compact resource carrier remains one RT_GROUP_ICON entry and one RT_ICON image.
